@@ -570,6 +570,18 @@ private:
 	void timer_tick(s32 param);
 	emu_timer *m_timer;
 
+	// The SCN2681 DUART output port drives the serial EEPROM's CS/DI/CLK lines.
+	// The ROM's SetEepromLines (@0x62a0) updates these with TWO back-to-back DUART
+	// OPR writes per call (clear-mask to Set-Output-Port-Bits reg then set-mask to
+	// Reset-Output-Port-Bits reg), and mc68681 fires outport_cb after EACH write, so
+	// the inline handler would see the transient intermediate state and feed the
+	// edge-triggered eeprom a spurious CS/CLK edge mid-frame. Latch the raw outport
+	// byte and apply it to the eeprom once, from a zero-delay timer, so only the
+	// settled value reaches the device.
+	TIMER_CALLBACK_MEMBER(eeprom_settle);
+	emu_timer *m_eeprom_timer;
+	u8 m_eeprom_opr;
+
 	u16 m_tmr_ctrl;
 	u16 m_tmr_period;
 };
@@ -646,7 +658,10 @@ void ncd88k_base::machine_start()
 
 	save_item(NAME(m_vreg));
 
+	save_item(NAME(m_eeprom_opr));
+
 	m_timer = timer_alloc(FUNC(ncd88k_base::timer_tick), this);
+	m_eeprom_timer = timer_alloc(FUNC(ncd88k_base::eeprom_settle), this);
 }
 
 void ncdmcx_state::machine_start()
@@ -670,6 +685,8 @@ void ncd88k_base::machine_reset()
 	m_tmr_ctrl = 0;
 	m_tmr_period = 0;
 	m_timer->reset();
+
+	m_eeprom_opr = 0;
 
 	std::ranges::fill(m_vreg, 0);
 }
@@ -710,9 +727,12 @@ void ncd88k_base::common(machine_config &config, u32 clock)
 	m_duart->outport_cb().set(
 		[this](u8 data)
 		{
-			m_eeprom->cs_write(BIT(data, 5));
-			m_eeprom->di_write(BIT(data, 4));
-			m_eeprom->clk_write(BIT(data, 6));
+			// Latch the raw outport byte and drive the eeprom from a zero-delay
+			// timer so the two back-to-back OPR writes in SetEepromLines (@0x62a0)
+			// collapse into one settled CS/DI/CLK update, avoiding the spurious
+			// mid-frame CS edge that reset the Microwire state machine.
+			m_eeprom_opr = data;
+			m_eeprom_timer->adjust(attotime::zero);
 		});
 
 	RS232_PORT(config, m_serial[0], default_rs232_devices, nullptr); // mouse?
@@ -1157,6 +1177,16 @@ void ncd88k_base::timer_update()
 void ncd88k_base::timer_tick(s32 param)
 {
 	irq_w<6>(1);
+}
+
+TIMER_CALLBACK_MEMBER(ncd88k_base::eeprom_settle)
+{
+	// Apply the settled DUART output-port byte to the eeprom exactly once, so the
+	// edge-triggered CS/DI/CLK inputs only see clean transitions (a complete
+	// Microwire frame) rather than the transient between the two OPR writes.
+	m_eeprom->di_write(BIT(m_eeprom_opr, 4));
+	m_eeprom->clk_write(BIT(m_eeprom_opr, 6));
+	m_eeprom->cs_write(BIT(m_eeprom_opr, 5));
 }
 
 void ncdmcx_state::vreg0_w(u32 data)

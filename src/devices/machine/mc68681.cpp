@@ -690,7 +690,14 @@ uint8_t duart_base_device::read(offs_t offset)
 		break;
 
 	case 0x04: /* IPCR */
-		r = IPCR;
+		// Per the SCN2681 datasheet, IPCR[3:0] always reflect the CURRENT level of
+		// inputs IP3-IP0, while IPCR[7:4] are the change-detect flags. The ipN_w
+		// handlers only refresh IPCR[3:0] when their pin toggles, so an input that
+		// is driven to a level once and then held (never toggled) would leave
+		// IPCR[3:0] stale. Report the live input levels here (the same source the
+		// "Input Ports" register 0x0D returns) so a plain IPCR read does not depend
+		// on a prior toggle. The change flags [7:4] are left untouched below.
+		r = (IPCR & 0xf0) | (IP_last_state & 0x0f);
 
 		// reading this clears all the input change bits
 		IPCR &= 0x0f;
