@@ -67,6 +67,7 @@
 #include "machine/eepromser.h"
 #include "machine/icd2061a.h"
 #include "machine/mc68681.h"
+#include "machine/pckeybrd.h"
 #include "video/bt45x.h"
 #include "video/bt47x.h"
 
@@ -76,6 +77,438 @@
 #include "logmacro.h"
 
 namespace {
+
+/*
+ * ROM-less high-level PC/AT keyboard for the pc_kbdc bus.
+ *
+ * The ncd19c uses the glue-ASIC keyboard path: an at_ssrt synchronous serial
+ * receiver/transmitter talks the PC/AT keyboard protocol over the pc_kbdc bus.
+ * All of MAME's selectable pc_at_keyboards require an MCU ROM dump that is not
+ * present in the ncd romset, so a default boot would fatally fail with
+ * "Required files are missing". This device provides a keyboard with no ROM
+ * requirement: the PS/2 serial state machine (modelled on hle_ps2_mouse_device)
+ * is coupled to a command handler for the subset of the AT keyboard command set
+ * that the ncd firmware's keyboard init uses (reset, set scan code set 3,
+ * per-key typematic programming, read ID, enable/disable, set LEDs/rate). Key
+ * scancode generation is delegated to the stock at_keyboard_device running in
+ * scan code set 3, which is what the firmware selects (init string at ROM data
+ * 0x0800cf70: f5 f0 03 fa fc.. f4 f2 f2).
+ */
+class hle_at_keyboard_device
+	: public device_t
+	, public device_pc_kbd_interface
+{
+public:
+	hle_at_keyboard_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock = 0);
+
+protected:
+	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+
+	// device_pc_kbd_interface overrides
+	virtual void clock_write(int state) override;
+
+private:
+	void resume();
+	TIMER_CALLBACK_MEMBER(serial);
+	void keypress(int state);
+
+	void tx_enqueue(u8 data) { if (m_tx_len < std::size(m_tx_buf)) m_tx_buf[m_tx_len++] = data; }
+	void command(u8 data);
+
+	bool const clock_held(unsigned usec) const { return (machine().time() - m_clock_changed) >= attotime::from_usec(usec); }
+
+	required_device<at_keyboard_device> m_kbd;
+
+	emu_timer *m_serial;
+	attotime m_clock_changed;
+
+	enum : u8
+	{
+		IDLE,
+		COMMAND,
+
+		RX_START,
+		RX_CLOCK_LO0,
+		RX_CLOCK_LO1,
+		RX_CLOCK_HI0,
+		RX_CLOCK_HI1,
+
+		TX_START,
+		TX_CLOCK_LO0,
+		TX_CLOCK_LO1,
+		TX_CLOCK_HI0,
+		TX_CLOCK_HI1,
+	};
+	u8 m_state;
+	unsigned m_bit;
+
+	u8 m_data;
+	unsigned m_parity;
+	u8 m_rx_cmd;
+	bool m_rx_pending;
+
+	// command handler state
+	u8 m_expect_param; // command awaiting a parameter byte (0 = none)
+
+	// response fifo (ACKs, BAT, keyboard id)
+	u8 m_tx_buf[8];
+	unsigned m_tx_len;
+	unsigned m_tx_pos;
+};
+
+DEFINE_DEVICE_TYPE_PRIVATE(HLE_AT_KEYBOARD, device_pc_kbd_interface, hle_at_keyboard_device, "ncd_hle_at_kbd", "HLE PC/AT Keyboard (NCD)")
+
+static constexpr attotime kbd_serial_cycle = attotime::from_usec(25);
+
+hle_at_keyboard_device::hle_at_keyboard_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock)
+	: device_t(mconfig, HLE_AT_KEYBOARD, tag, owner, clock)
+	, device_pc_kbd_interface(mconfig, *this)
+	, m_kbd(*this, "kbd")
+{
+}
+
+void hle_at_keyboard_device::device_add_mconfig(machine_config &config)
+{
+	// the firmware selects scan code set 3 (0xF0 0x03), so generate those codes
+	AT_KEYB(config, m_kbd, pc_keyboard_device::KEYBOARD_TYPE::AT, 3);
+	m_kbd->keypress().set(FUNC(hle_at_keyboard_device::keypress));
+}
+
+void hle_at_keyboard_device::device_start()
+{
+	save_item(NAME(m_state));
+	save_item(NAME(m_bit));
+	save_item(NAME(m_data));
+	save_item(NAME(m_parity));
+	save_item(NAME(m_rx_cmd));
+	save_item(NAME(m_rx_pending));
+	save_item(NAME(m_expect_param));
+	save_item(NAME(m_tx_buf));
+	save_item(NAME(m_tx_len));
+	save_item(NAME(m_tx_pos));
+
+	set_pc_kbdc_device();
+
+	m_serial = timer_alloc(FUNC(hle_at_keyboard_device::serial), this);
+}
+
+void hle_at_keyboard_device::device_reset()
+{
+	m_state = IDLE;
+	m_bit = 0;
+	m_data = 0;
+	m_parity = 0;
+	m_rx_cmd = 0;
+	m_rx_pending = false;
+	m_expect_param = 0;
+
+	// the stock at_keyboard enqueues its own 0xAA on reset; this device generates
+	// the BAT result itself, so discard anything the at_keyboard has queued
+	while (m_kbd->read())
+		;
+
+	// power-on: BAT result
+	m_tx_len = 0;
+	m_tx_pos = 0;
+	tx_enqueue(0xaa);
+
+	// release clock and data lines
+	m_pc_kbdc->data_write_from_kb(1);
+	m_pc_kbdc->clock_write_from_kb(1);
+
+	// kick the serial engine so the BAT result is transmitted once the host
+	// releases the clock line
+	resume();
+}
+
+void hle_at_keyboard_device::keypress(int state)
+{
+	// the at_keyboard has data available; transmit it to the host
+	if (state)
+		resume();
+}
+
+void hle_at_keyboard_device::clock_write(int state)
+{
+	// record when the clock signal last changed state
+	m_clock_changed = machine().time();
+
+	// resume serial communication
+	resume();
+}
+
+void hle_at_keyboard_device::resume()
+{
+	if (clock_signal() && m_state == IDLE)
+	{
+		// check if the host is sending a start bit
+		if (!data_signal())
+			m_state = RX_START;
+
+		// start serial communication
+		if (!m_serial->enabled())
+			m_serial->adjust(kbd_serial_cycle, 0, kbd_serial_cycle);
+	}
+}
+
+void hle_at_keyboard_device::serial(s32 param)
+{
+	// host may inhibit device communication by holding the clock low for 100µs
+	if (!clock_signal() && clock_held(100))
+	{
+		m_state = IDLE;
+
+		// release clock and data lines
+		m_pc_kbdc->data_write_from_kb(1);
+		m_pc_kbdc->clock_write_from_kb(1);
+
+		// stop serial communication
+		m_serial->enable(false);
+		return;
+	}
+
+	switch (m_state)
+	{
+	case IDLE:
+		if (clock_signal())
+		{
+			// transmit a queued command response first, then any key scancode
+			// produced by the delegate at_keyboard
+			u8 pending = 0;
+			if (m_tx_pos < m_tx_len)
+			{
+				pending = m_tx_buf[m_tx_pos++];
+				if (m_tx_pos == m_tx_len)
+				{
+					m_tx_len = 0;
+					m_tx_pos = 0;
+				}
+			}
+			else
+			{
+				// read a key scancode from the delegate keyboard, discarding any
+				// protocol bytes it emits on its own (its power-on 0xAA BAT and
+				// command ACKs are handled by this device's command handler). The
+				// make codes the at_keyboard produces already match the scan codes
+				// the ncd firmware decodes against its keymap, so they are passed
+				// through unchanged (0xF0 break prefix included).
+				do
+					pending = m_kbd->read();
+				while (pending == 0xaa || pending == 0xfa);
+			}
+
+			if (pending)
+			{
+				m_data = pending;
+				m_state = TX_START;
+			}
+			else if (!m_rx_pending)
+				m_serial->enable(false);
+		}
+		break;
+
+	case RX_START:
+		// check for start bit
+		if (!data_signal())
+		{
+			m_state = RX_CLOCK_LO0;
+
+			m_data = 0;
+			m_parity = 1;
+			m_bit = 0;
+		}
+		break;
+
+	case RX_CLOCK_LO0:
+		// assert clock
+		m_state = RX_CLOCK_LO1;
+		m_pc_kbdc->clock_write_from_kb(0);
+		break;
+
+	case RX_CLOCK_LO1:
+		// hold clock
+		m_state = RX_CLOCK_HI0;
+		break;
+
+	case RX_CLOCK_HI0:
+		// release clock
+		m_state = RX_CLOCK_HI1;
+		m_pc_kbdc->clock_write_from_kb(1);
+		break;
+
+	case RX_CLOCK_HI1:
+		switch (m_bit)
+		{
+		case 8: // parity bit
+			m_state = RX_CLOCK_LO0;
+			if (data_signal() == (m_parity & 1))
+			{
+				m_rx_cmd = m_data;
+				m_rx_pending = true;
+			}
+			m_bit++;
+			break;
+
+		case 9: // acknowledge
+			if (data_signal())
+			{
+				m_state = RX_CLOCK_LO0;
+				m_pc_kbdc->data_write_from_kb(0);
+				m_bit++;
+			}
+			break;
+
+		case 10: // finished
+			m_state = m_rx_pending ? COMMAND : IDLE;
+			m_pc_kbdc->data_write_from_kb(1);
+			break;
+
+		default: // data bit
+			m_state = RX_CLOCK_LO0;
+			m_parity += data_signal();
+			m_data |= (data_signal() << m_bit++);
+			break;
+		}
+		break;
+
+	case COMMAND:
+		m_state = IDLE;
+		m_rx_pending = false;
+		command(m_rx_cmd);
+		resume();
+		break;
+
+	case TX_START:
+		m_parity = 1;
+		m_bit = 0;
+
+		// start bit
+		m_state = TX_CLOCK_LO0;
+		m_pc_kbdc->data_write_from_kb(0);
+		break;
+
+	case TX_CLOCK_LO0:
+		// assert clock
+		m_state = TX_CLOCK_LO1;
+		m_pc_kbdc->clock_write_from_kb(0);
+		break;
+
+	case TX_CLOCK_LO1:
+		// hold clock
+		m_state = TX_CLOCK_HI0;
+		break;
+
+	case TX_CLOCK_HI0:
+		// release clock
+		m_state = TX_CLOCK_HI1;
+		m_pc_kbdc->clock_write_from_kb(1);
+		break;
+
+	case TX_CLOCK_HI1:
+		switch (m_bit)
+		{
+		case 8: // parity bit
+			m_state = TX_CLOCK_LO0;
+			m_pc_kbdc->data_write_from_kb(m_parity & 1);
+			m_bit++;
+			break;
+
+		case 9: // stop bit
+			m_state = TX_CLOCK_LO0;
+			m_pc_kbdc->data_write_from_kb(1);
+			m_bit++;
+			break;
+
+		case 10: // finished
+			m_state = IDLE;
+			break;
+
+		default: // data bit
+			m_state = TX_CLOCK_LO0;
+			m_parity += BIT(m_data, m_bit);
+			m_pc_kbdc->data_write_from_kb(BIT(m_data, m_bit));
+			m_bit++;
+			break;
+		}
+		break;
+	}
+}
+
+void hle_at_keyboard_device::command(u8 data)
+{
+	// a pending multi-byte command consumes this byte as its parameter
+	if (m_expect_param)
+	{
+		u8 const cmd = m_expect_param;
+		m_expect_param = 0;
+
+		// every parameter byte is acknowledged
+		tx_enqueue(0xfa);
+
+		// select scan code set in the delegate keyboard so generated scancodes
+		// match what the firmware programmed (0xF0 <set>)
+		if (cmd == 0xf0 && data >= 1 && data <= 3)
+			m_kbd->set_type(pc_keyboard_device::KEYBOARD_TYPE::AT, data);
+
+		return;
+	}
+
+	switch (data)
+	{
+	case 0xed: // set/reset LEDs (one parameter byte)
+	case 0xf0: // get/set scan code set (one parameter byte)
+	case 0xf3: // set typematic rate/delay (one parameter byte)
+	case 0xfb: // MCA: set specific key typematic (one parameter byte)
+	case 0xfc: // MCA: set specific key make/release (one parameter byte)
+	case 0xfd: // MCA: set specific key make only (one parameter byte)
+		m_expect_param = data;
+		tx_enqueue(0xfa);
+		break;
+
+	case 0xee: // echo
+		tx_enqueue(0xee);
+		break;
+
+	case 0xf2: // read keyboard id
+		tx_enqueue(0xfa);
+		tx_enqueue(0xab); // MF2 keyboard id, high byte
+		tx_enqueue(0x83); // ... low byte
+		break;
+
+	case 0xf4: // enable scanning
+		tx_enqueue(0xfa);
+		m_kbd->enable(1);
+		break;
+
+	case 0xf5: // disable scanning (and set defaults)
+	case 0xf6: // set defaults
+		tx_enqueue(0xfa);
+		m_kbd->enable(data == 0xf6);
+		break;
+
+	case 0xf7: case 0xf8: case 0xf9: case 0xfa:
+		// MCA: set all keys typematic / make-release / make-only / all three
+		tx_enqueue(0xfa);
+		break;
+
+	case 0xfe: // resend (not tracked; acknowledge)
+		tx_enqueue(0xfa);
+		break;
+
+	case 0xff: // reset: ack then BAT result
+		m_expect_param = 0;
+		tx_enqueue(0xfa);
+		tx_enqueue(0xaa);
+		break;
+
+	default:
+		// acknowledge unrecognised commands so init does not stall
+		tx_enqueue(0xfa);
+		break;
+	}
+}
 
 class ncd88k_base : public driver_device
 {
@@ -126,6 +559,7 @@ protected:
 	u8 m_msk;
 	u8 m_kbd;
 	u8 m_clk;
+	u8 m_vidid; // video board id latch (0x01d8'0001 bit 7); ncd19c color-vs-greyscale probe
 
 	u32 m_vreg[3];
 
@@ -205,6 +639,7 @@ void ncd88k_base::machine_start()
 	save_item(NAME(m_msk));
 	save_item(NAME(m_kbd));
 	save_item(NAME(m_clk));
+	save_item(NAME(m_vidid));
 
 	save_item(NAME(m_tmr_ctrl));
 	save_item(NAME(m_tmr_period));
@@ -230,6 +665,7 @@ void ncd88k_base::machine_reset()
 	m_msk = 0;
 	m_kbd = 0;
 	m_clk = 0;
+	m_vidid = 0;
 
 	m_tmr_ctrl = 0;
 	m_tmr_period = 0;
@@ -316,6 +752,14 @@ void ncd88k_base::common(machine_config &config, u32 clock)
 void ncd88k_state::ncd19c(machine_config &config)
 {
 	common(config, 15'000'000);
+
+	// The glue-ASIC keyboard path (at_ssrt over pc_kbdc) is correct for the 19c,
+	// but every pc_at_keyboards option needs an MCU ROM that is not in the romset.
+	// Default the keyboard slot to a ROM-less HLE AT keyboard so the terminal boots
+	// with a working keyboard by default (no -kbdc "" required). ncdmcx is untouched
+	// because this override is applied only here, not in common().
+	m_kbdc->option_add("hle_at", HLE_AT_KEYBOARD);
+	m_kbdc->set_default_option("hle_at");
 
 	m_ram->slot<0>().set_ioport("J8");
 	m_ram->slot<1>().set_ioport("J9");
@@ -509,6 +953,45 @@ void ncd88k_state::data_map(address_map &map)
 	ncd88k_base::data_map(map);
 
 	map(0x0140'0000, 0x0140'001f).m(m_ramdac, FUNC(bt458_device::map)).umask32(0xff00'0000);
+	// The Bt458 is also reachable on the big-endian low byte-lane aliases at
+	// 0x01400003/7/b/f. The firmware's ProbeDacPresence (ROM @0x11d4) writes and
+	// reads back the CLUT through these _be lanes to confirm the RAMDAC is present;
+	// mapping the same device registers here lets that probe round-trip as on real
+	// hardware. The 4 device registers are at device_base + 0/4/8/C with a 4-byte
+	// stride, so both lanes auto-increment the address/palette registers identically.
+	map(0x0140'0000, 0x0140'001f).m(m_ramdac, FUNC(bt458_device::map)).umask32(0x0000'00ff);
+
+	// 0x01d8'0001: override the base-class kbd_r/ctl_w handler so that bit 7 becomes
+	// a read/writable latch. DetectColorVsGreyscale (ROM @0x7d2c) sets bit 7, reads it
+	// back as set, clears it and reads it back as clear to decide COLOR (result 1) vs
+	// GREYSCALE (result 2); the 19c is a color board, so bit 7 must track writes. The
+	// ctl_w side effects on bits 0-2 and the kbd_r value are preserved unchanged.
+	map(0x01d8'0001, 0x01d8'0001).lrw8(
+		[this]()
+		{
+			return (m_kbd ^ 0x10) | (m_vidid & 0x80);
+		}, "kbd_vidid_r",
+		[this](u8 data)
+		{
+			// soft interrupt set/clear
+			if (data & 1)
+				m_int |= 0x01;
+			else
+				m_int &= ~0x01;
+
+			// timer interrupt clear
+			if (data & 2)
+				m_int &= ~0x40;
+
+			// vsync interrupt clear
+			if (data & 4)
+				m_int &= ~0x10;
+
+			m_cpu->set_input_line(INPUT_LINE_IRQ0, bool(m_int & m_msk));
+
+			// video board id presence latch (color-vs-greyscale probe)
+			m_vidid = data & 0x80;
+		}, "ctl_vidid_w");
 
 	map(0x01d8'0002, 0x01d8'0002).lw8(
 		[this](u8 data)
