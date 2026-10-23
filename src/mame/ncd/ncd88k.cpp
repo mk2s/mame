@@ -1313,27 +1313,41 @@ u32 ncd88k_state::blt_window_r(offs_t offset)
 		u32 const dst = m_vram[widx];
 		u32 result = blt_rop(func, src, dst);
 
-		// partial-word masking from BLT_GEOM: start_bit/end_bit are pixel columns
-		// expressed as bit positions inside a 32-bit word (byte-lane granularity,
-		// per the depth==8 glyph packing). Build a byte-lane mask covering the
-		// range [end_bit .. start_bit]; a full word yields 0xffffffff so the
-		// common full-span fill/copy is unmasked.
+		// partial-word masking from BLT_GEOM. start_bit/end_bit are the first and
+		// last valid pixel COLUMNS of the addressed 32-pixel word, encoded as bit
+		// positions within a 32-bit word per the confirmed depth==8 packing (spec
+		// 3.1): the X server builds end_bit = ((x0+w-1)&3)*8+7 and start_bit =
+		// (x0&3)*-8+0x1f. A word holds 4 8bpp pixels big-endian, where byte lane 3
+		// (bits 24..31) is the LEFTMOST pixel and lane 0 (bits 0..7) the rightmost,
+		// exactly as screen_update decodes them (BIT(pixel,24,8) -> x+0).
+		//
+		// Decode back to pixel positions (0 = leftmost .. 3 = rightmost):
+		//   first_pos = 3 - (start_bit >> 3)   (start_bit 31->pos0, 7->pos3)
+		//   last_pos  =      end_bit   >> 3     (end_bit  31->pos3, 7->pos0)
+		// The lane for pixel position 'pos' is (3 - pos). Valid positions span
+		// [first_pos .. last_pos]; the full-word case start_bit==end_bit==0x1f
+		// decodes to positions 0..3, i.e. all four lanes -> 0xffffffff, so the
+		// dominant full-span fill/copy/clear is written unmasked (this is the
+		// root-window-clear path). Confirmed interpretation: direct linear VRAM
+		// offset + big-endian pixel-column decode (plan section 0, evidence 4-5).
 		u32 const start_bit = m_blt_geom & 0x1f;
 		u32 const end_bit = (m_blt_geom >> 8) & 0x1f;
+		u32 const first_pos = 3 - (start_bit >> 3); // leftmost valid pixel (0..3)
+		u32 const last_pos = end_bit >> 3;          // rightmost valid pixel (0..3)
 		u32 geom_mask = 0;
-		u32 const lo = (end_bit < start_bit) ? end_bit : start_bit;
-		u32 const hi = (end_bit < start_bit) ? start_bit : end_bit;
-		for (u32 lane = 0; lane < 4; lane++)
+		if (first_pos <= last_pos)
 		{
-			// byte lane 'lane' occupies bits [lane*8 .. lane*8+7]; include it if
-			// any of its bits fall within [lo .. hi].
-			u32 const lane_lo = lane * 8;
-			u32 const lane_hi = lane_lo + 7;
-			if (lane_hi >= lo && lane_lo <= hi)
-				geom_mask |= 0xffu << lane_lo;
+			for (u32 pos = first_pos; pos <= last_pos; pos++)
+			{
+				u32 const lane = 3 - pos;           // big-endian: pos0 -> lane3
+				geom_mask |= 0xffu << (lane * 8);
+			}
 		}
-		if (geom_mask == 0)
+		else
+		{
+			// inconsistent span (should not occur for valid geom) -> write whole word
 			geom_mask = 0xffff'ffff;
+		}
 
 		// 0x36 is a 16-bit half-word access; restrict to the low 16 bits.
 		if (mode == 0x36)
