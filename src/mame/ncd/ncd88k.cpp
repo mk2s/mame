@@ -622,7 +622,7 @@ private:
 	void kbd_irq();
 
 	// NCD19c hardware 2-D blitter (see implementation notes above blt_window_r)
-	u32 blt_window_r(offs_t offset);
+	u32 blt_window_r(offs_t offset, u32 mem_mask);
 
 	required_device<bt458_device> m_ramdac;
 
@@ -636,11 +636,7 @@ private:
 	// 1-bit-per-pixel glyph/stipple bitmap through the 0x20 window (one 32-bit
 	// MSB-first word per destination row); the engine expands each set bit into a
 	// full 8bpp foreground pixel on the following 0x2e/0x36 destination write(s).
-	u32 m_blt_msrc;       // latched 1bpp glyph/stipple source word (MSB = leftmost pixel)
-	bool m_blt_msrc_valid; // a 0x20 mono-source word is pending for the next dest write
-	u32 m_blt_mbit;       // columns already consumed from the current mono word (0,4,8,...)
-	u32 m_blt_bg;         // background pixel for opaque stipple (clear bits); 0 = transparent default
-	bool m_blt_opaque;    // opaque-stipple mode (BLT_FUNC mode bit 16): clear bits -> bg
+
 };
 
 class ncdmcx_state : public ncd88k_base
@@ -708,11 +704,7 @@ void ncd88k_state::machine_start()
 	save_item(NAME(m_blt_geom));
 	save_item(NAME(m_blt_src));
 	save_item(NAME(m_blt_src_valid));
-	save_item(NAME(m_blt_msrc));
-	save_item(NAME(m_blt_msrc_valid));
-	save_item(NAME(m_blt_mbit));
-	save_item(NAME(m_blt_bg));
-	save_item(NAME(m_blt_opaque));
+
 }
 
 void ncd88k_state::machine_reset()
@@ -724,11 +716,7 @@ void ncd88k_state::machine_reset()
 	m_blt_geom = 0;
 	m_blt_src = 0;
 	m_blt_src_valid = false;
-	m_blt_msrc = 0;
-	m_blt_msrc_valid = false;
-	m_blt_mbit = 0;
-	m_blt_bg = 0;
-	m_blt_opaque = false;
+
 }
 
 void ncdmcx_state::machine_start()
@@ -1130,10 +1118,6 @@ void ncd88k_state::data_map(address_map &map)
 		[this](u32 data)
 		{
 			m_blt_func = data;
-			// BLT_FUNC mode bit 16 selects opaque-stipple text (func mode word
-			// 0x00010033 in the log): clear glyph bits write the background colour
-			// instead of leaving the destination untouched (transparent).
-			m_blt_opaque = BIT(data, 16);
 			LOG("%s: blt_func 0x%08x\n", machine().describe_context(), data);
 		}, "blt_func_w");
 	map(0x01c8'0000, 0x01c8'0003).lw32(
@@ -1141,8 +1125,6 @@ void ncd88k_state::data_map(address_map &map)
 		{
 			m_blt_geom = data; // arms the op
 			m_blt_src_valid = false;
-			m_blt_msrc_valid = false; // a new op starts with no pending mono source
-			m_blt_mbit = 0;
 			LOG("%s: blt_geom 0x%08x\n", machine().describe_context(), data);
 		}, "blt_geom_w");
 
@@ -1152,7 +1134,7 @@ void ncd88k_state::data_map(address_map &map)
 	// (0x2E rop r-m-w, 0x20 source fetch, 0x26 dest read-back, 0x36 half-word);
 	// the low 24 bits are a direct linear VRAM byte offset. Each read executes the
 	// armed op synchronously and returns 0. See blt_window_r.
-	map(0x2000'0000, 0x3fff'ffff).lr32(NAME([this](offs_t offset) { return blt_window_r(offset); }));
+	map(0x2000'0000, 0x3fff'ffff).lr32(NAME([this](offs_t offset, u32 mem_mask) { return blt_window_r(offset, mem_mask); }));
 }
 
 void ncdmcx_state::data_map(address_map &map)
@@ -1295,7 +1277,7 @@ static u32 blt_rop(u8 func, u32 src, u32 dst)
 	}
 }
 
-u32 ncd88k_state::blt_window_r(offs_t offset)
+u32 ncd88k_state::blt_window_r(offs_t offset, u32 mem_mask)
 {
 	// the trigger performs writes, so do nothing for debugger/side-effect-free reads
 	if (machine().side_effects_disabled())
@@ -1314,26 +1296,11 @@ u32 ncd88k_state::blt_window_r(offs_t offset)
 	switch (mode)
 	{
 	case 0x20:
-		// source-fetch window. The X server streams two different kinds of source
-		// through 0x20:
-		//   (a) 8bpp CopyArea pixel words, consumed verbatim by the next 0x2e write;
-		//   (b) 1bpp monochrome glyph/stipple words (the text/cursor path), one
-		//       MSB-first bitmap word per destination row (BINARY-PROVEN: the glyph
-		//       loop at PC 0x04136714/0x04136994 reads 0x20 once per row, source
-		//       address +4/row, then writes 0x2e dest +0x800/row - see the oslog
-		//       trace at line ~988123). The engine must EXPAND each 1 bit into a
-		//       full 8bpp foreground pixel on the following dest write(s).
-		// We latch the fetched word into BOTH the 8bpp CopyArea source and the
-		// monochrome glyph latch; the destination write picks whichever is
-		// appropriate. A mono op is distinguished at the dest write by the armed
-		// BLT_GEOM sub-word geometry (see the 0x2e/0x36 case). Latching a fresh
-		// 0x20 word resets the consumed-bit window so the first dest word of the
-		// new row takes the leftmost glyph bits.
+		// source-fetch window: latch the 8bpp source pixel word for the next dest
+		// write (CopyArea, or a software-expanded text/stipple pixel run). Confirmed
+		// 8bpp (not 1bpp) from the live capture - see the 0x2e/0x36 source comment.
 		m_blt_src = m_vram[widx];
 		m_blt_src_valid = true;
-		m_blt_msrc = m_vram[widx]; // raw 1bpp word, MSB = leftmost pixel
-		m_blt_msrc_valid = true;
-		m_blt_mbit = 0;
 		return 0;
 
 	case 0x26:
@@ -1346,125 +1313,47 @@ u32 ncd88k_state::blt_window_r(offs_t offset)
 		u8 const func = m_blt_func & 0x0f;
 		u32 const dst = m_vram[widx];
 
-		// Decide how to interpret a pending 0x20 source word. Both the 8bpp
-		// CopyArea path and the 1bpp glyph/stipple (text/cursor) path prime a
-		// source word through the 0x20 window just before the 0x2e/0x36 dest
-		// write, so the mere presence of a pending 0x20 word is NOT enough to tell
-		// them apart (BINARY-PROVEN: FUN_04128000 copy and FUN_04136658/FUN_041359xx
-		// text share the same 0x20->0x36->0x2e access pattern and the same BLT_GEOM
-		// shift packing). The clean discriminator is BLT_FUNC:
-		//   - CopyArea uses a BARE GXfunction: GXcopy 0x03 or GXcopyInverted 0x0c
-		//     (upper mode bits all zero).           -> treat 0x20 word as 8bpp.
-		//   - Glyph/stipple text uses a stipple raster-op: GXor 0x07 (transparent
-		//     text) or an opaque-stipple mode word 0x00010033 / 0x000B0033 (mode
-		//     byte bits 16-23 nonzero).             -> expand 0x20 word 1bpp->8bpp.
-		// (BINARY-PROVEN from the oslog: func writers 0x04128140/0x0412EBCC emit
-		// only 0x03/0x0c; the text routine 0x04135FEC emits 0x07/0x00010033/
-		// 0x000B0033. The solid-fill / root-window-clear path never fetches 0x20,
-		// so m_blt_msrc_valid is false there and this whole branch is skipped -
-		// the working fill path is byte-for-byte unchanged.)
-		bool const func_is_text =
-			(func == 0x7) || (((m_blt_func >> 16) & 0xff) != 0);
-		bool const mono = m_blt_msrc_valid && func_is_text;
-
-		u32 src;
-		u32 nibble = 0, expand = 0; // for logging
-		if (mono)
-		{
-			// --- 1bpp monochrome glyph/stipple -> 8bpp expansion ---
-			//
-			// The 0x20 source word holds 32 MSB-first glyph bits (bit 31 = leftmost
-			// pixel). One source word feeds a whole destination row, i.e. several
-			// successive 0x2e/0x36 dest words (the oslog shows one 0x20 read then
-			// two 0x2e writes per ~8px row; a wider glyph consumes up to 8 dest
-			// words from the one 32-bit word). m_blt_mbit tracks how many columns of
-			// this word have already been consumed by earlier dest words of the
-			// same row; it is reset to 0 on each fresh 0x20 fetch.
-			//
-			// BLT_GEOM bits 16-23 carry the horizontal sub-pixel alignment the X
-			// server computed as shift = (xoff==0) ? 0 : (0x20 - xoff), xoff = x&3
-			// (BINARY-PROVEN FUN_04136658 depth==8 branch). Rotating the source word
-			// LEFT by that shift brings glyph pixel 0 to bit 31 so it lands on the
-			// first addressed destination column - this is cfb's BitRight(c, xoff)
-			// expressed as a left rotate in MSB-first order. (Content rephrased for
-			// licensing compliance.)
-			u32 const shift = (m_blt_geom >> 16) & 0x3f;
-			u32 const aligned = shift ? ((m_blt_msrc << shift) | (m_blt_msrc >> (32 - shift)))
-									  : m_blt_msrc;
-			// take the 4 glyph bits mapping to this dest word (next nibble, MSB-first)
-			nibble = (aligned >> (28 - (m_blt_mbit & 0x1c))) & 0xf;
-			// expand each set bit to a full 0xff byte lane in big-endian lane order:
-			// bit 0x8 (leftmost pixel) -> lane 3 (bits 31..24), ... matching the cfb
-			// cfb8StippleMasks[] table and screen_update's BIT(pixel,24,8)==x+0 order.
-			if (nibble & 0x8) expand |= 0xffu << 24;
-			if (nibble & 0x4) expand |= 0xffu << 16;
-			if (nibble & 0x2) expand |= 0xffu << 8;
-			if (nibble & 0x1) expand |= 0xffu << 0;
-			// set bits select the foreground pixel; clear bits either select the
-			// background (opaque stipple, func mode bit 16) or leave the destination
-			// untouched (transparent glyph/stipple - the common white-on-dark text).
-			u32 const bg_or_dst = m_blt_opaque ? m_blt_bg : dst;
-			src = (m_blt_fg & expand) | (bg_or_dst & ~expand);
-			m_blt_mbit += 4;            // advance to the next 4 glyph columns
-			if (m_blt_mbit >= 32)       // whole source word consumed
-				m_blt_msrc_valid = false;
-		}
-		else
-		{
-			// 8bpp CopyArea source (pending 0x20 word) or solid fill/clear/set
-			// (fg register). The pending source is consumed by this write.
-			src = m_blt_src_valid ? m_blt_src : m_blt_fg;
-			m_blt_msrc_valid = false;   // a non-text op cancels any stale mono latch
-		}
+		// Source selection. The word streamed through the 0x20 window is ALREADY
+		// 8bpp pixel data, NOT a 1bpp bitmap. Binary-confirmed from a live -oslog
+		// capture of the text/UI drawing: the 0x20 window returns solid 8bpp color
+		// words (src = 0x01010101 = pixel value 1 in all four lanes, with
+		// partial-word edge variants 0x00000101 / 0x01010100) combined with GXor
+		// (func 0x07). The NCD X server derives from X11R5 cfb, an 8bpp COLOR
+		// framebuffer DDX that expands 1bpp font/stipple bits to 8bpp pixels IN
+		// SOFTWARE before the blit; the hardware engine only moves and rop-combines
+		// 8bpp words. There is therefore NO hardware 1bpp->8bpp expansion: a pending
+		// 0x20 source word is used verbatim as the 8bpp source operand; with no
+		// pending source (solid fill/clear/set) the fg register is the source. (An
+		// earlier build mis-expanded these solid 8bpp source words as if they were
+		// 1bpp glyph bitmaps, which produced the sparse vertical-stripe "text".)
+		u32 const src = m_blt_src_valid ? m_blt_src : m_blt_fg;
 		m_blt_src_valid = false;
 		u32 result = blt_rop(func, src, dst);
 
-		// partial-word masking from BLT_GEOM. start_bit/end_bit are the first and
-		// last valid pixel COLUMNS of the addressed 32-pixel word, encoded as bit
-		// positions within a 32-bit word per the confirmed depth==8 packing (spec
-		// 3.1): the X server builds end_bit = ((x0+w-1)&3)*8+7 and start_bit =
-		// (x0&3)*-8+0x1f. A word holds 4 8bpp pixels big-endian, where byte lane 3
-		// (bits 24..31) is the LEFTMOST pixel and lane 0 (bits 0..7) the rightmost,
-		// exactly as screen_update decodes them (BIT(pixel,24,8) -> x+0).
+		// Lane selection follows the CPU ACCESS WIDTH, not a per-word BLT_GEOM mask.
+		// Binary-proven (see .agents/tasks/ncd19c-geom-fill-report.md, sections 3
+		// and 5): BLT_GEOM start_bit/end_bit are the X11R5 cfb maskbits() LEFT and
+		// RIGHT edge masks that apply ONLY to the first and last 32-bit word of a
+		// horizontal run; every interior word is written FULL. The old code derived
+		// a per-word pixel-lane mask from geom and applied it to EVERY 0x2e write,
+		// which tiled a partial word (e.g. 0xFFFF0000 for geom 0x00000F1F) across the
+		// whole row -> the vertical stripes. BLT_GEOM is now only the arm trigger.
 		//
-		// Decode back to pixel positions (0 = leftmost .. 3 = rightmost):
-		//   first_pos = 3 - (start_bit >> 3)   (start_bit 31->pos0, 7->pos3)
-		//   last_pos  =      end_bit   >> 3     (end_bit  31->pos3, 7->pos0)
-		// The lane for pixel position 'pos' is (3 - pos). Valid positions span
-		// [first_pos .. last_pos]; the full-word case start_bit==end_bit==0x1f
-		// decodes to positions 0..3, i.e. all four lanes -> 0xffffffff, so the
-		// dominant full-span fill/copy/clear is written unmasked (this is the
-		// root-window-clear path). Confirmed interpretation: direct linear VRAM
-		// offset + big-endian pixel-column decode (plan section 0, evidence 4-5).
-		u32 const start_bit = m_blt_geom & 0x1f;
-		u32 const end_bit = (m_blt_geom >> 8) & 0x1f;
-		u32 const first_pos = 3 - (start_bit >> 3); // leftmost valid pixel (0..3)
-		u32 const last_pos = end_bit >> 3;          // rightmost valid pixel (0..3)
-		u32 geom_mask = 0;
-		if (first_pos <= last_pos)
-		{
-			for (u32 pos = first_pos; pos <= last_pos; pos++)
-			{
-				u32 const lane = 3 - pos;           // big-endian: pos0 -> lane3
-				geom_mask |= 0xffu << (lane * 8);
-			}
-		}
-		else
-		{
-			// inconsistent span (should not occur for valid geom) -> write whole word
-			geom_mask = 0xffff'ffff;
-		}
-
-		// NOTE: the 0x36 window is NOT a fixed 16-bit framebuffer alias. The oslog
-		// mask histogram shows four CPU access widths through it (&FF, &FF00,
-		// &FFFF, &FFFFFFFF), and it is used by BOTH the fill/copy path (FUN_0412D56C)
-		// and the glyph path (FUN_041369xx) as a byte/half-word-granular dest/mask
-		// access. The byte lanes it actually touches are already selected by the
-		// BLT_GEOM start/end sub-word decode above (geom_mask / first_pos..last_pos),
-		// so the previous unconditional `geom_mask &= 0x0000ffff` clamp was wrong -
-		// it corrupted the glyph/text byte-lane edges (contributing to the striped
-		// text) and is removed. 0x36 and 0x2e now share the same geom sub-word mask.
-		result = (result & geom_mask) | (dst & ~geom_mask);
+		// Instead the X server issues ld/ld.h/ld.b of the exact width for each lane
+		// group, so MAME delivers a mem_mask covering just the touched byte lanes.
+		// This is a MAME big-endian 32-bit space, so the lowest address maps to the
+		// most-significant byte lane (matching screen_update, where BIT(pixel,24,8)
+		// is the leftmost pixel x+0):
+		//   ld.b +0 -> mem_mask 0xFF000000 (bits 31..24, pixel x+0, leftmost)
+		//   ld.b +1 -> mem_mask 0x00FF0000 (bits 23..16, pixel x+1)
+		//   ld.b +2 -> mem_mask 0x0000FF00 (bits 15..8,  pixel x+2)
+		//   ld.b +3 -> mem_mask 0x000000FF (bits 7..0,   pixel x+3, rightmost)
+		//   ld.h +0 -> 0xFFFF0000   ld.h +2 -> 0x0000FFFF   ld -> 0xFFFFFFFF
+		//
+		//   0x2e: full-word interior/solid fill (always read with a 32-bit ld) ->
+		//         write all four lanes, mem_mask ignored for lane selection.
+		//   0x36: ragged left/right edge trim (read with ld.h/ld.b) -> write only
+		//         the byte lanes covered by mem_mask.
 
 		// plane/write mask: upper BLT_FUNC bytes hold a replicated plane-enable
 		// byte. When zero (the dominant copy case relies on BLT_FGCOLOR for an
@@ -1476,34 +1365,18 @@ u32 ncd88k_state::blt_window_r(offs_t offset)
 			result = (result & pmask) | (dst & ~pmask);
 		}
 
-		m_vram[widx] = result;
+		// 0x2e writes the whole word; 0x36 confines the write to the accessed lanes.
+		u32 const write_mask = (mode == 0x36) ? mem_mask : 0xffff'ffffu;
+		m_vram[widx] = (result & write_mask) | (dst & ~write_mask);
 
 		static unsigned s_blt_log = 0;
 		if (s_blt_log < 8)
 		{
 			s_blt_log++;
-			LOG("blt: mode %02x off 0x%06x func %x fg 0x%08x geom 0x%08x -> 0x%08x\n",
-				mode, off, func, m_blt_fg, m_blt_geom, result);
+			LOG("blt: mode %02x off 0x%06x func %x fg 0x%08x geom 0x%08x mask 0x%08x -> 0x%08x\n",
+				mode, off, func, m_blt_fg, m_blt_geom, write_mask, m_vram[widx]);
 		}
 
-		// Dedicated trace for the first few glyph/stipple (mono) expansions, to aid
-		// the user's visual debugging: shows the raw 1bpp source word, the geom
-		// start/end/shift alignment, the consumed column offset, the expanded byte
-		// mask and the resulting VRAM pixels. A glyph row should produce non-uniform
-		// per-row results (real character shapes), not a repeated byte pattern.
-		if (mono)
-		{
-			static unsigned s_mono_log = 0;
-			if (s_mono_log < 16)
-			{
-				s_mono_log++;
-				u32 const shift = (m_blt_geom >> 16) & 0x3f;
-				LOG("blt-mono: mode %02x off 0x%06x msrc 0x%08x shift %u col %u start %u end %u "
-					"nib 0x%x expand 0x%08x fg 0x%08x opq %d dst 0x%08x -> 0x%08x\n",
-					mode, off, m_blt_msrc, shift, (m_blt_mbit - 4) & 0x1f, start_bit, end_bit,
-					nibble, expand, m_blt_fg, m_blt_opaque, dst, result);
-			}
-		}
 		return 0;
 	}
 
