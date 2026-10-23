@@ -60,6 +60,7 @@
 
 #include "bus/pc_kbd/keyboards.h"
 #include "bus/pc_kbd/pc_kbdc.h"
+#include "bus/rs232/hlemouse.h"
 #include "bus/rs232/rs232.h"
 #include "cpu/m88000/m88000.h"
 #include "machine/am79c90.h"
@@ -73,7 +74,7 @@
 
 #include "screen.h"
 
-//#define VERBOSE (LOG_GENERAL)
+#define VERBOSE (LOG_GENERAL)
 #include "logmacro.h"
 
 namespace {
@@ -570,6 +571,18 @@ private:
 	void timer_tick(s32 param);
 	emu_timer *m_timer;
 
+	// Glue interrupt bit 4 (0x10) is the vertical-retrace (vsync) interrupt, the
+	// ~70 Hz periodic clock both firmwares consume: the boot ROM (glue_irq_dispatch
+	// @0x47C0 -> timer_tick_isr @0x5030, which increments g_dwTickCount, paces the
+	// keyboard command pump, and sets the "Vertical interrupt" flag) and the X server
+	// (dispatcher FUN_041d5800 @0x041d59c8 -> hardclock FUN_041c2950, the scheduler
+	// clock). It is driven by the screen's vblank (see common()), but as a LATCHED
+	// interrupt: only the leading edge sets m_int bit 0x10, and it is cleared only by
+	// the firmware's software ack (ctl_w, control bit 0x04). Modelling it as a
+	// self-clearing vblank level lost ticks whenever the X server had bit 4 masked
+	// across the short vblank window, starving the scheduler (hang at cursor.snf).
+	void vblank_w(int state);
+
 	// The SCN2681 DUART output port drives the serial EEPROM's CS/DI/CLK lines.
 	// The ROM's SetEepromLines (@0x62a0) updates these with TWO back-to-back DUART
 	// OPR writes per call (clear-mask to Set-Output-Port-Bits reg then set-mask to
@@ -598,6 +611,9 @@ public:
 	void ncd19c(machine_config &config);
 
 protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
 	virtual void data_map(address_map &map) override ATTR_COLD;
 
 private:
@@ -605,7 +621,17 @@ private:
 
 	void kbd_irq();
 
+	// NCD19c hardware 2-D blitter (see implementation notes above blt_window_r)
+	u32 blt_window_r(offs_t offset);
+
 	required_device<bt458_device> m_ramdac;
+
+	// blitter control-register latches (all write-only on real hw, no status/IRQ)
+	u32 m_blt_fg;   // 0x01c00000 BLT_FGCOLOR  (fill/foreground pixel, byte replicated x4 by the X server)
+	u32 m_blt_func; // 0x01c40000 BLT_FUNC     (low byte = X11 GXfunction; upper bytes = plane/write mask)
+	u32 m_blt_geom; // 0x01c80000 BLT_GEOM     (rows<<16 | (words-1)<<13 | end_bit<<8 | start_bit; arms the op)
+	u32 m_blt_src;  // latched source word from the 0x20 source-fetch window
+	bool m_blt_src_valid; // a 0x20 source word has been fetched and not yet consumed
 };
 
 class ncdmcx_state : public ncd88k_base
@@ -662,6 +688,28 @@ void ncd88k_base::machine_start()
 
 	m_timer = timer_alloc(FUNC(ncd88k_base::timer_tick), this);
 	m_eeprom_timer = timer_alloc(FUNC(ncd88k_base::eeprom_settle), this);
+}
+
+void ncd88k_state::machine_start()
+{
+	ncd88k_base::machine_start();
+
+	save_item(NAME(m_blt_fg));
+	save_item(NAME(m_blt_func));
+	save_item(NAME(m_blt_geom));
+	save_item(NAME(m_blt_src));
+	save_item(NAME(m_blt_src_valid));
+}
+
+void ncd88k_state::machine_reset()
+{
+	ncd88k_base::machine_reset();
+
+	m_blt_fg = 0;
+	m_blt_func = 0;
+	m_blt_geom = 0;
+	m_blt_src = 0;
+	m_blt_src_valid = false;
 }
 
 void ncdmcx_state::machine_start()
@@ -735,7 +783,13 @@ void ncd88k_base::common(machine_config &config, u32 clock)
 			m_eeprom_timer->adjust(attotime::zero);
 		});
 
-	RS232_PORT(config, m_serial[0], default_rs232_devices, nullptr); // mouse?
+	// DUART Channel A (RxDA 0x0100000c) carries the pointer: a 3-button serial mouse
+	// (MS/Logitech protocol, 1200 baud 7N1), serviced by the downloaded X server, not
+	// the boot ROM. Attach the HLE Logitech 3-button serial mouse by default so the X
+	// server sees a working pointer; it can be overridden via -serial0.
+	RS232_PORT(config, m_serial[0], default_rs232_devices, "logitech_mouse");
+	m_serial[0]->option_add("logitech_mouse", LOGITECH_HLE_SERIAL_MOUSE);
+	m_serial[0]->option_add("msft_mouse", MSFT_HLE_SERIAL_MOUSE);
 	RS232_PORT(config, m_serial[1], default_rs232_devices, nullptr); // aux?
 
 	m_duart->a_tx_cb().set(m_serial[0], FUNC(rs232_port_device::write_txd));
@@ -758,7 +812,11 @@ void ncd88k_base::common(machine_config &config, u32 clock)
 
 	SCREEN(config, m_screen);
 	m_screen->set_raw(125'000'000, 1680, 0, 1280, 1063, 0, 1024); // 74.4 kHz horizontal, 70 Hz vertical
-	m_screen->screen_vblank().set(FUNC(ncd88k_base::irq_w<4>));
+	// Vertical-retrace interrupt (glue bit 4, the ~70 Hz clock both firmwares use).
+	// Route vblank through vblank_w, which SETs bit 4 on the leading edge only and
+	// relies on the firmware's ctl_w ack to clear it (latched), rather than the
+	// self-clearing level that irq_w<4> would produce - see vblank_w().
+	m_screen->screen_vblank().set(FUNC(ncd88k_base::vblank_w));
 
 	AT_SSRT(config, m_kbds);
 	m_kbds->clk().set(m_kbdc, FUNC(pc_kbdc_device::clock_write_from_mb));
@@ -917,11 +975,12 @@ void ncd88k_base::data_map(address_map &map)
 			else
 				m_int &= ~0x01;
 
-			// timer interrupt clear
+			// interval-timer (glue bit 6, 0x40) interrupt clear
 			if (data & 2)
 				m_int &= ~0x40;
 
-			// vsync interrupt clear
+			// periodic scheduler clock-tick (glue bit 4, 0x10) ack/clear - the X
+			// server writes control bit 0x04 here after servicing the tick
 			if (data & 4)
 				m_int &= ~0x10;
 
@@ -999,11 +1058,12 @@ void ncd88k_state::data_map(address_map &map)
 			else
 				m_int &= ~0x01;
 
-			// timer interrupt clear
+			// interval-timer (glue bit 6, 0x40) interrupt clear
 			if (data & 2)
 				m_int &= ~0x40;
 
-			// vsync interrupt clear
+			// periodic scheduler clock-tick (glue bit 4, 0x10) ack/clear - the X
+			// server writes control bit 0x04 here after servicing the tick
 			if (data & 4)
 				m_int &= ~0x10;
 
@@ -1037,7 +1097,37 @@ void ncd88k_state::data_map(address_map &map)
 			}
 		}, "kbd_rx_ack");
 
+	// NCD19c hardware 2-D blitter control registers (write-only, big-endian).
+	// These three latches are set by the X server before each drawing op; the op
+	// itself is executed by the read-triggered VRAM window below. 0x01cc'0000 is
+	// CRTC video timing (boot-only) and is deliberately left unmapped here.
+	map(0x01c0'0000, 0x01c0'0003).lw32(
+		[this](u32 data)
+		{
+			m_blt_fg = data;
+			LOG("%s: blt_fg   0x%08x\n", machine().describe_context(), data);
+		}, "blt_fg_w");
+	map(0x01c4'0000, 0x01c4'0003).lw32(
+		[this](u32 data)
+		{
+			m_blt_func = data;
+			LOG("%s: blt_func 0x%08x\n", machine().describe_context(), data);
+		}, "blt_func_w");
+	map(0x01c8'0000, 0x01c8'0003).lw32(
+		[this](u32 data)
+		{
+			m_blt_geom = data; // arms the op
+			m_blt_src_valid = false;
+			LOG("%s: blt_geom 0x%08x\n", machine().describe_context(), data);
+		}, "blt_geom_w");
+
 	map(0x0e00'0000, 0x0e1f'ffff).ram().share("vram");
+
+	// NCD19c blitter read-trigger window. The top address byte selects the mode
+	// (0x2E rop r-m-w, 0x20 source fetch, 0x26 dest read-back, 0x36 half-word);
+	// the low 24 bits are a direct linear VRAM byte offset. Each read executes the
+	// armed op synchronously and returns 0. See blt_window_r.
+	map(0x2000'0000, 0x3fff'ffff).lr32(NAME([this](offs_t offset) { return blt_window_r(offset); }));
 }
 
 void ncdmcx_state::data_map(address_map &map)
@@ -1103,11 +1193,12 @@ void ncdmcx_state::data_map(address_map &map)
 			else
 				m_int &= ~0x01;
 
-			// timer interrupt clear
+			// interval-timer (glue bit 6, 0x40) interrupt clear
 			if (data & 2)
 				m_int &= ~0x40;
 
-			// vsync interrupt clear
+			// periodic scheduler clock-tick (glue bit 4, 0x10) ack/clear - the X
+			// server writes control bit 0x04 here after servicing the tick
 			if (data & 4)
 				m_int &= ~0x10;
 
@@ -1118,6 +1209,163 @@ void ncdmcx_state::data_map(address_map &map)
 	map(0x01d8'0002, 0x01d8'0002).lr8([this]() { return BIT(m_mid, 3) << 6; }, "mid_3_r");
 
 	map(0x0e00'0000, 0x0e3f'ffff).ram().share("vram"); // M5M482256J x4 (256kx8 x4)
+}
+
+/*
+ * NCD19c hardware 2-D blitter engine.
+ *
+ * The 19c board carries an undocumented shift-and-rop block mover with three
+ * write-only control registers (BLT_FGCOLOR 0x01c00000, BLT_FUNC 0x01c40000,
+ * BLT_GEOM 0x01c80000, latched above) and a family of read-triggered VRAM
+ * windows in 0x20000000-0x3fffffff. The X server never writes pixels to the
+ * plain framebuffer during drawing; it latches fg/func/geom then performs a
+ * stream of *reads* in a window, discarding each loaded value (m88k `ld r0`).
+ * Each read is a trigger: the engine applies the latched raster-op and writes
+ * the result into the same linear VRAM at 0x0e000000 that screen_update reads
+ * (0x2e000000 == 0x0e000000 | 0x20000000). There is no busy/status register,
+ * no polling and no IRQ, so the op is performed synchronously inside the read
+ * and 0 is returned.
+ *
+ * CONFIRMED COORDINATE DECODE (from ncd19c-blitter-plan.md §0): the low 24 bits
+ * of a window read address are a DIRECT linear byte offset into the same 2 MB
+ * VRAM screen_update renders; the ASIC does NOT re-scale by stride. The X
+ * server already computed base + y*stride + x (2048-byte / 0x800 stride, 1 byte
+ * per pixel) in software and OR-ed only the window selector into the high byte.
+ * Evidence: (a) Ghidra decompile of the fill routine FUN_0412ccd0 builds the
+ * trigger address as (base | 0x28000000) + y*stride + x; (b) the copy routine
+ * FUN_04128000 forms dest = base|0x2800<<16, source = base|0x2000<<16 and walks
+ * +stride per scanline; (c) the live MMIO log shows 0x2E window low-24 offsets
+ * running 0x000..0x4fc (1280 bytes visible) then jumping by 0x800 to the next
+ * scanline - exactly screen_update's 1280 visible + 768 gap = 2048 pitch; all
+ * sampled offsets are < 0x200000. (d) the same low-24 value appears verbatim in
+ * the 0x20/0x26/0x2e/0x36 logs, so the high byte is purely a mode selector.
+ *
+ * The u32 at a given byte offset holds 4 horizontally-adjacent 8bpp pixels in
+ * big-endian lane order (bits 31..24 = leftmost pixel), matching screen_update.
+ */
+
+// Apply the X11 GXfunction raster-op (low nibble of BLT_FUNC) over source and
+// destination words. src is BLT_FGCOLOR for solid fills, or the latched source
+// word for CopyArea; dst is the current VRAM word.
+static u32 blt_rop(u8 func, u32 src, u32 dst)
+{
+	switch (func & 0x0f)
+	{
+	case 0x0: return 0;              // GXclear
+	case 0x1: return src & dst;      // GXand
+	case 0x2: return src & ~dst;     // GXandReverse
+	case 0x3: return src;            // GXcopy
+	case 0x4: return ~src & dst;     // GXandInverted
+	case 0x5: return dst;            // GXnoop
+	case 0x6: return src ^ dst;      // GXxor
+	case 0x7: return src | dst;      // GXor
+	case 0x8: return ~(src | dst);   // GXnor
+	case 0x9: return ~(src ^ dst);   // GXequiv
+	case 0xa: return ~dst;           // GXinvert
+	case 0xb: return src | ~dst;     // GXorReverse
+	case 0xc: return ~src;           // GXcopyInverted
+	case 0xd: return ~src | dst;     // GXorInverted
+	case 0xe: return ~(src & dst);   // GXnand
+	default:  return ~u32(0);        // GXset (0xf)
+	}
+}
+
+u32 ncd88k_state::blt_window_r(offs_t offset)
+{
+	// the trigger performs writes, so do nothing for debugger/side-effect-free reads
+	if (machine().side_effects_disabled())
+		return 0;
+
+	u32 const addr = 0x2000'0000 + (offset << 2);
+	u8 const mode = addr >> 24;             // 0x2e / 0x20 / 0x26 / 0x36
+	offs_t const off = addr & 0x00ff'ffff;  // DIRECT linear VRAM byte offset
+
+	// clamp to the 2 MB VRAM extent screen_update renders
+	if (off >= 0x20'0000)
+		return 0;
+
+	offs_t const widx = off >> 2;           // u32 index into m_vram
+
+	switch (mode)
+	{
+	case 0x20:
+		// source-fetch window: latch the VRAM word as the current source
+		// operand (used by CopyArea's src stream) and return without writing.
+		m_blt_src = m_vram[widx];
+		m_blt_src_valid = true;
+		return 0;
+
+	case 0x26:
+		// dest read-back priming for rops that need the destination; no write.
+		return 0;
+
+	case 0x2e:
+	case 0x36:
+	{
+		u8 const func = m_blt_func & 0x0f;
+
+		// source operand: CopyArea primes the source via the 0x20 window just
+		// before the 0x2e dest write, so when a freshly-fetched source word is
+		// pending use it; otherwise (solid fill/clear/set) the fg register is the
+		// source. The pending source is consumed by this write.
+		u32 const src = m_blt_src_valid ? m_blt_src : m_blt_fg;
+		m_blt_src_valid = false;
+		u32 const dst = m_vram[widx];
+		u32 result = blt_rop(func, src, dst);
+
+		// partial-word masking from BLT_GEOM: start_bit/end_bit are pixel columns
+		// expressed as bit positions inside a 32-bit word (byte-lane granularity,
+		// per the depth==8 glyph packing). Build a byte-lane mask covering the
+		// range [end_bit .. start_bit]; a full word yields 0xffffffff so the
+		// common full-span fill/copy is unmasked.
+		u32 const start_bit = m_blt_geom & 0x1f;
+		u32 const end_bit = (m_blt_geom >> 8) & 0x1f;
+		u32 geom_mask = 0;
+		u32 const lo = (end_bit < start_bit) ? end_bit : start_bit;
+		u32 const hi = (end_bit < start_bit) ? start_bit : end_bit;
+		for (u32 lane = 0; lane < 4; lane++)
+		{
+			// byte lane 'lane' occupies bits [lane*8 .. lane*8+7]; include it if
+			// any of its bits fall within [lo .. hi].
+			u32 const lane_lo = lane * 8;
+			u32 const lane_hi = lane_lo + 7;
+			if (lane_hi >= lo && lane_lo <= hi)
+				geom_mask |= 0xffu << lane_lo;
+		}
+		if (geom_mask == 0)
+			geom_mask = 0xffff'ffff;
+
+		// 0x36 is a 16-bit half-word access; restrict to the low 16 bits.
+		if (mode == 0x36)
+			geom_mask &= 0x0000'ffff;
+
+		result = (result & geom_mask) | (dst & ~geom_mask);
+
+		// plane/write mask: upper BLT_FUNC bytes hold a replicated plane-enable
+		// byte. When zero (the dominant copy case relies on BLT_FGCOLOR for an
+		// all-planes copy) treat it as "all planes" so it is a no-op.
+		u32 const pbyte = (m_blt_func >> 8) & 0xff;
+		if (pbyte)
+		{
+			u32 const pmask = pbyte | (pbyte << 8) | (pbyte << 16) | (pbyte << 24);
+			result = (result & pmask) | (dst & ~pmask);
+		}
+
+		m_vram[widx] = result;
+
+		static unsigned s_blt_log = 0;
+		if (s_blt_log < 8)
+		{
+			s_blt_log++;
+			LOG("blt: mode %02x off 0x%06x func %x fg 0x%08x geom 0x%08x -> 0x%08x\n",
+				mode, off, func, m_blt_fg, m_blt_geom, result);
+		}
+		return 0;
+	}
+
+	default:
+		return 0;
+	}
 }
 
 u32 ncd88k_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -1167,16 +1415,41 @@ void ncd88k_base::timer_update()
 {
 	if ((m_tmr_ctrl & 0x0100) && m_tmr_period)
 	{
-		attotime const period = attotime::from_ticks(m_tmr_period, 20_MHz_XTAL / 64);
+		// The firmware's companion interval timer derives from a 10 MHz reference
+		// (Xncd19c FUN_041e0160: 10000000/(period<<1)), so drive the periodic tick
+		// from the same base rather than the earlier unverified 20MHz/64 guess.
+		// TODO: calibrate the exact divisor against the nono oracle by watching the
+		// X-server clock globals (DAT_08094bf0 / DAT_080a2710) advance at real time.
+		attotime const period = attotime::from_ticks(m_tmr_period, 10'000'000);
+		LOG("timer_update: enabled ctrl=0x%04x period=0x%04x -> %s\n", m_tmr_ctrl, m_tmr_period, period.as_string());
 		m_timer->adjust(period, 0, period);
 	}
 	else
+	{
+		LOG("timer_update: disabled ctrl=0x%04x period=0x%04x\n", m_tmr_ctrl, m_tmr_period);
 		m_timer->reset();
+	}
 }
 
 void ncd88k_base::timer_tick(s32 param)
 {
+	// The glue PROGRAMMABLE timer (regs 0x01dc/0x01e0) is NOT the periodic scheduler
+	// clock - that is the latched ~70 Hz bit-4 vsync tick in vblank_w(). The programmable timer
+	// is a general-purpose interval source: the ROM arms LANCE-related timing on bit 6
+	// and the X server's one-shot interval-timer handler (FUN_041e0160) reads bit 6.
+	// Keep it on bit 6 as the stock driver did.
 	irq_w<6>(1);
+}
+
+void ncd88k_base::vblank_w(int state)
+{
+	// Vertical-retrace interrupt on glue bit 4 (0x10). Latched: SET m_int bit 0x10 on
+	// the leading edge of vblank only; do NOT clear it when vblank ends. Real hardware
+	// latches the vsync interrupt until the firmware acks it (ctl_w, control bit 0x04 ->
+	// m_int &= ~0x10). A self-clearing level would drop ticks that begin and end while
+	// the X server has bit 4 masked at raised spl, starving its scheduler.
+	if (state)
+		irq_w<4>(1);
 }
 
 TIMER_CALLBACK_MEMBER(ncd88k_base::eeprom_settle)
@@ -1205,8 +1478,10 @@ void ncd88k_base::vreg1_w(u32 data)
 	if (data ^ m_vreg[1])
 	{
 		LOG("video mode %ux%u\n", width, height);
-		// TODO: figure out video timing parameters from ICD and other registers
-		m_screen->configure(width + 400, height + 40, rectangle(0, width - 1, 0, height - 1), attotime::from_hz(60));
+		// TODO: figure out video timing parameters from ICD and other registers.
+		// Use ~70 Hz vertical refresh to match the firmware's 70 Hz hardclock and the
+		// set_raw() 70 Hz comment (the bit-4 vsync tick in vblank_w() is this rate).
+		m_screen->configure(width + 400, height + 40, rectangle(0, width - 1, 0, height - 1), attotime::from_hz(70));
 
 		m_vreg[1] = data;
 	}
