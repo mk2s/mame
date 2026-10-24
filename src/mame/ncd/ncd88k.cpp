@@ -626,12 +626,18 @@ private:
 
 	required_device<bt458_device> m_ramdac;
 
-	// blitter control-register latches (all write-only on real hw, no status/IRQ)
-	u32 m_blt_fg;   // 0x01c00000 BLT_FGCOLOR  (fill/foreground pixel, byte replicated x4 by the X server)
-	u32 m_blt_func; // 0x01c40000 BLT_FUNC     (low byte = X11 GXfunction; upper bytes = plane/write mask)
+	// blitter control-register latches (all write-only on real hw, no status/IRQ).
+	// Register semantics proven from the Xncd19c fill engines (Ghidra 0412cde4 /
+	// 0412ebc8, reading the X11 GC struct): see .agents/tasks/
+	// ncd19c-bltfunc-planemask-investigation-report.md.
+	u32 m_blt_fg;   // 0x01c00000: the PLANE / WRITE MASK (GC planemask byte replicated x4),
+	                // NOT the fill color. Usually 0xffffffff (all planes).
+	u32 m_blt_func; // 0x01c40000 BLT_FUNC: bits 0..3 = X11 GXfunction (rop);
+	                // bits 4..7 = hw control/"go" nibble (ignored for rendering);
+	                // bits 8..15 = FOREGROUND PIXEL index (replicated into bits 16..23).
 	u32 m_blt_geom; // 0x01c80000 BLT_GEOM     (rows<<16 | (words-1)<<13 | end_bit<<8 | start_bit; arms the op)
 	u32 m_blt_src;  // latched source word from the 0x20 source-fetch window
-	bool m_blt_src_valid; // a 0x20 source word has been fetched and not yet consumed
+	bool m_blt_src_valid; // a 0x20 source word is latched (persists until re-armed or re-fetched)
 	// Monochrome (1bpp) glyph/stipple expansion state. The X server streams a
 	// 1-bit-per-pixel glyph/stipple bitmap through the 0x20 window (one 32-bit
 	// MSB-first word per destination row); the engine expands each set bit into a
@@ -1111,9 +1117,9 @@ void ncd88k_state::data_map(address_map &map)
 	map(0x01c0'0000, 0x01c0'0003).lw32(
 		[this](u32 data)
 		{
-			m_blt_fg = data;
-			LOG("%s: blt_fg   0x%08x\n", machine().describe_context(), data);
-		}, "blt_fg_w");
+			m_blt_fg = data; // plane/write mask (GC planemask byte x4), not fill color
+			LOG("%s: blt_pmask 0x%08x\n", machine().describe_context(), data);
+		}, "blt_pmask_w");
 	map(0x01c4'0000, 0x01c4'0003).lw32(
 		[this](u32 data)
 		{
@@ -1252,8 +1258,9 @@ void ncdmcx_state::data_map(address_map &map)
  */
 
 // Apply the X11 GXfunction raster-op (low nibble of BLT_FUNC) over source and
-// destination words. src is BLT_FGCOLOR for solid fills, or the latched source
-// word for CopyArea; dst is the current VRAM word.
+// destination words. src is the foreground pixel (BLT_FUNC bits 8..15 replicated)
+// for solid fills, or the latched source word for CopyArea; dst is the current
+// VRAM word.
 static u32 blt_rop(u8 func, u32 src, u32 dst)
 {
 	switch (func & 0x0f)
@@ -1296,9 +1303,8 @@ u32 ncd88k_state::blt_window_r(offs_t offset, u32 mem_mask)
 	switch (mode)
 	{
 	case 0x20:
-		// source-fetch window: latch the 8bpp source pixel word for the next dest
-		// write (CopyArea, or a software-expanded text/stipple pixel run). Confirmed
-		// 8bpp (not 1bpp) from the live capture - see the 0x2e/0x36 source comment.
+		// source-fetch window (VRAM->VRAM copy): latch the 8bpp source pixel word for
+		// the next dest write. Confirmed 8bpp (not 1bpp) from the live capture.
 		m_blt_src = m_vram[widx];
 		m_blt_src_valid = true;
 		return 0;
@@ -1326,8 +1332,24 @@ u32 ncd88k_state::blt_window_r(offs_t offset, u32 mem_mask)
 		// pending source (solid fill/clear/set) the fg register is the source. (An
 		// earlier build mis-expanded these solid 8bpp source words as if they were
 		// 1bpp glyph bitmaps, which produced the sparse vertical-stripe "text".)
-		u32 const src = m_blt_src_valid ? m_blt_src : m_blt_fg;
-		m_blt_src_valid = false;
+		// A latched 0x20 source word feeds EVERY dest access until the next 0x20
+		// fetch replaces it - not just the first. Binary-confirmed from the live
+		// trace: a glyph word is drawn by a 0x36 + 0x2e PAIR that share one source
+		// word; the X server re-fetches 0x20 once per word-pair. Consuming the latch
+		// after the first (0x36) access left the paired 0x2e access with no source,
+		// so it fell back to fg (0xffffffff) and GXor'd the whole word white,
+		// erasing the text the 0x36 had just drawn. The latch therefore persists
+		// (it is only overwritten by a new 0x20 read, see case 0x20). Solid fills
+		// never fetch 0x20, so m_blt_src_valid stays false for them and this is a
+		// no-op on the working fill path.
+		// Source operand selection:
+		//  - CopyArea / glyph blit: the word latched from the 0x20/0x28 source window.
+		//  - solid fill (no source latched): the FOREGROUND PIXEL, which lives in
+		//    BLT_FUNC bits 8..15 (replicated x4), NOT in 0x01c00000 (that register is
+		//    the plane/write mask). Proven at Ghidra 0412cde4 / 0412ebc8.
+		u32 const fg_pixel = (m_blt_func >> 8) & 0xff;
+		u32 const fg_word  = fg_pixel * 0x01010101u;
+		u32 const src = m_blt_src_valid ? m_blt_src : fg_word;
 		u32 result = blt_rop(func, src, dst);
 
 		// Lane selection follows the CPU ACCESS WIDTH, not a per-word BLT_GEOM mask.
@@ -1355,27 +1377,20 @@ u32 ncd88k_state::blt_window_r(offs_t offset, u32 mem_mask)
 		//   0x36: ragged left/right edge trim (read with ld.h/ld.b) -> write only
 		//         the byte lanes covered by mem_mask.
 
-		// plane/write mask: upper BLT_FUNC bytes hold a replicated plane-enable
-		// byte. When zero (the dominant copy case relies on BLT_FGCOLOR for an
-		// all-planes copy) treat it as "all planes" so it is a no-op.
-		u32 const pbyte = (m_blt_func >> 8) & 0xff;
-		if (pbyte)
-		{
-			u32 const pmask = pbyte | (pbyte << 8) | (pbyte << 16) | (pbyte << 24);
-			result = (result & pmask) | (dst & ~pmask);
-		}
+		// Plane / write mask: the 0x01c00000 register (m_blt_fg) holds the X11 GC
+		// planemask byte replicated x4. Writes only affect the enabled planes;
+		// disabled planes keep the destination value. It is normally 0xffffffff
+		// (all planes), making this a no-op for the common case. (Previously the
+		// driver wrongly derived a plane mask from BLT_FUNC byte 1 - which is really
+		// the foreground pixel - and treated 0x01c00000 as the fill color, so a
+		// GXcopy fg=0x02 / planemask=0xff fill stored 0x03 instead of 0x02. See
+		// .agents/tasks/ncd19c-bltfunc-planemask-investigation-report.md.)
+		u32 const pmask = m_blt_fg ? m_blt_fg : 0xffff'ffffu;
+		result = (result & pmask) | (dst & ~pmask);
 
 		// 0x2e writes the whole word; 0x36 confines the write to the accessed lanes.
 		u32 const write_mask = (mode == 0x36) ? mem_mask : 0xffff'ffffu;
 		m_vram[widx] = (result & write_mask) | (dst & ~write_mask);
-
-		static unsigned s_blt_log = 0;
-		if (s_blt_log < 8)
-		{
-			s_blt_log++;
-			LOG("blt: mode %02x off 0x%06x func %x fg 0x%08x geom 0x%08x mask 0x%08x -> 0x%08x\n",
-				mode, off, func, m_blt_fg, m_blt_geom, write_mask, m_vram[widx]);
-		}
 
 		return 0;
 	}
