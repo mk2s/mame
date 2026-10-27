@@ -32,6 +32,14 @@ local MCP_PORT = 2160
 local PROM_LO = 0x0
 local PROM_HI = 0x3ffff
 
+-- Maximum raw RGBA payload (bytes) the plugin will inline on the NDJSON control
+-- channel. The channel is for small control messages, not bulk image transport;
+-- keeping the inline payload inside a single kernel send buffer is the
+-- structural guarantee that one screenshot op cannot wedge the listener. A
+-- caller that wants the real pixels reads the PNG file the plugin always writes.
+-- On ncd19c (1280*1024*4 = 5.2 MB) inline always degrades to a documented note.
+local MAX_INLINE_BYTES = 262144  -- 256 KiB of raw RGBA
+
 local reset_subscription, stop_subscription
 
 --------------------------------------------------------------------------------
@@ -698,10 +706,37 @@ function mcpbridge.startplugin()
 		local result = { path = path }
 		if args.inline then
 			local w, h = manager.machine.video:snapshot_size()
-			local pixels = manager.machine.video:snapshot_pixels()
-			result.image_rgba = base64_encode(pixels)
+			w = math.floor(tonumber(w) or 0)
+			h = math.floor(tonumber(h) or 0)
 			result.width = w
 			result.height = h
+			local expected = w * h * 4
+			-- Bound first: never materialize or base64-encode a payload larger
+			-- than the inline cap. On large-screen targets (e.g. ncd19c) this
+			-- always degrades to a note while still handing back the on-disk PNG.
+			if w <= 0 or h <= 0 then
+				result.inline = false
+				result.note = "inline image omitted: snapshot size unavailable; read the PNG at 'path'"
+			elseif expected > MAX_INLINE_BYTES then
+				result.inline = false
+				result.note = string.format(
+					"inline image omitted: %d bytes exceeds plugin inline cap %d; read the PNG at 'path'",
+					expected, MAX_INLINE_BYTES)
+			else
+				local pixels = manager.machine.video:snapshot_pixels()
+				-- Validate the buffer rather than base64-encoding garbage: the
+				-- raw RGBA must be a string of exactly width*height*4 bytes.
+				if type(pixels) ~= "string" or #pixels ~= expected then
+					result.inline = false
+					result.note = string.format(
+						"inline image omitted: snapshot_pixels returned %s (expected %d-byte RGBA); read the PNG at 'path'",
+						(type(pixels) == "string") and (#pixels .. " bytes") or type(pixels),
+						expected)
+				else
+					result.image_rgba = base64_encode(pixels)
+					result.inline = true
+				end
+			end
 		end
 		return result
 	end
@@ -764,6 +799,52 @@ function mcpbridge.startplugin()
 	socket:open("socket.127.0.0.1:" .. MCP_PORT)
 	print(string.format("mcpbridge: listening on 127.0.0.1:%d", MCP_PORT))
 
+	-- The OSD socket is non-blocking: socket:write performs a single raw
+	-- ::write and returns the byte count the kernel accepted, silently dropping
+	-- the remainder on EAGAIN (see src/osd/modules/file/posixsocket.cpp and
+	-- src/emu/fileio.cpp emu_file::write, which discards the short-write error).
+	-- A naive single socket:write of an oversized line therefore half-writes and
+	-- corrupts the wire stream, wedging the one-client listener. txbuf holds any
+	-- unflushed tail; it is drained at the top of each periodic tick before new
+	-- requests are read. tx_failed records an unrecoverable write error so the
+	-- loop can stop appending without throwing out of the periodic callback.
+	local txbuf = ""
+	local tx_failed = false
+
+	-- Push bytes onto the outbound queue; the actual draining happens in
+	-- socket_flush so that both fresh writes and the carried-over tail go
+	-- through one resumable path.
+	local function socket_enqueue(s)
+		if s ~= nil and #s > 0 then
+			txbuf = txbuf .. s
+		end
+	end
+
+	-- Drain as much of txbuf as the kernel will accept this tick. socket:write
+	-- returns the number of bytes accepted; a short write leaves the remainder
+	-- in txbuf for the next tick. Guarded so a binding error flips tx_failed
+	-- rather than propagating out of the periodic callback.
+	local function socket_flush()
+		if tx_failed or #txbuf == 0 then
+			return
+		end
+		local ok, written = pcall(function() return socket:write(txbuf) end)
+		if not ok then
+			tx_failed = true
+			print("mcpbridge: socket write error, dropping outbound buffer: " .. tostring(written))
+			txbuf = ""
+			return
+		end
+		written = tonumber(written) or 0
+		if written >= #txbuf then
+			txbuf = ""
+		elseif written > 0 then
+			txbuf = txbuf:sub(written + 1)
+		end
+		-- written == 0: kernel send buffer is full this tick; keep txbuf and
+		-- retry on the next tick (the listener stays serviceable meanwhile).
+	end
+
 	local function handle_line(line)
 		if line:match("^%s*$") then
 			return nil
@@ -792,7 +873,12 @@ function mcpbridge.startplugin()
 		end
 	end
 
-	emu.register_periodic(function ()
+	local function service_tick()
+		-- Always try to drain any unflushed outbound tail first, so a large
+		-- response (or a backed-up kernel send buffer) is delivered across
+		-- successive ticks instead of being dropped.
+		socket_flush()
+
 		if not cpu then
 			return
 		end
@@ -819,7 +905,7 @@ function mcpbridge.startplugin()
 		if running and stopped then
 			running = false
 			local reason = had_temp and "step" or "halt"
-			socket:write(json_encode({ event = "stopped", pc = hex(cpu.state["CURPC"].value), reason = reason }) .. "\n")
+			socket_enqueue(json_encode({ event = "stopped", pc = hex(cpu.state["CURPC"].value), reason = reason }) .. "\n")
 		elseif debugger.execution_state == "run" then
 			running = true
 		end
@@ -842,10 +928,33 @@ function mcpbridge.startplugin()
 			rxbuf = rxbuf:sub(nl + 1)
 			-- strip trailing CR if present
 			line = line:gsub("\r$", "")
-			local resp = handle_line(line)
-			if resp then
-				socket:write(resp .. "\n")
+			-- handle_line already wraps the op handler in pcall and returns a
+			-- JSON string (success OR a wire-error line). Guard the call itself
+			-- as a final backstop so a framing/encode surprise becomes a wire
+			-- error on this id rather than an uncaught raise out of the loop.
+			local hok, resp = pcall(handle_line, line)
+			if not hok then
+				resp = json_encode({ ok = false, error = { code = "internal", message = "handler crashed: " .. tostring(resp) } })
 			end
+			if resp then
+				socket_enqueue(resp .. "\n")
+			end
+			-- Flush eagerly so a response starts going out the same tick it was
+			-- produced; any tail that does not fit is carried in txbuf and
+			-- drained on subsequent ticks by the socket_flush at the top.
+			socket_flush()
+		end
+	end
+
+	-- The periodic callback MUST always return normally: an uncaught raise here
+	-- (e.g. from a binding) would stop MAME servicing the socket and the
+	-- one-client listener would be wedged with no path to recovery. Wrap the
+	-- whole body so any surprise is logged and swallowed, keeping the listener
+	-- serviceable on the next tick.
+	emu.register_periodic(function ()
+		local ok, err = pcall(service_tick)
+		if not ok then
+			print("mcpbridge: periodic tick error (swallowed): " .. tostring(err))
 		end
 	end)
 end

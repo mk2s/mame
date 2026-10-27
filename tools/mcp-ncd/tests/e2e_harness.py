@@ -31,7 +31,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from wire import WireClient, WireError  # noqa: E402
+from wire import (  # noqa: E402
+    MAX_INLINE_BYTES,
+    WireClient,
+    WireError,
+    screenshot_result_is_safe,
+)
 
 # --------------------------------------------------------------------------
 # Fixed facts for this target (ncd19c). The launch command is authoritative and
@@ -39,7 +44,10 @@ from wire import WireClient, WireError  # noqa: E402
 # --------------------------------------------------------------------------
 
 MAME_BIN = "/home/mk2s/Documents/mame/mame"
-PLUGINS_PATH = "/home/mk2s/Documents/mame/.worktrees/mcp-control/plugins"
+# The mcpbridge plugin lives in the main checkout's plugins/ tree. (The old
+# .worktrees/mcp-control/plugins path no longer exists; launching MAME with a
+# non-existent pluginspath leaves the bridge never listening.)
+PLUGINS_PATH = "/home/mk2s/Documents/mame/plugins"
 MACHINE = "ncd19c"
 
 # MAME resolves its default rompath ("roms") relative to its working directory,
@@ -429,29 +437,127 @@ def run_checks(h: Harness, client: WireClient, temp_files: list[str]) -> None:
 
     h.check("mame_load", check_load)
 
-    # ---- mame_screenshot: file path exists; inline RGBA is w*h*4 bytes ----
+    # ---- mame_screenshot: WHILE HALTED, both inline=false and inline=true
+    #      must return a real PNG, produce a safe response, and (critically)
+    #      leave the listener alive (a subsequent status still works). This is
+    #      the exact precondition of the bug: the CPU is halted at the reset
+    #      vector here, and screenshot previously killed the control socket. ---
     def check_screenshot():
-        fd, path = tempfile.mkstemp(prefix="ncd19c-e2e-", suffix=".png")
+        # Precondition: we are halted (prior checks ended on a halt).
+        _assert(_poll_halted(client), "expected CPU halted before screenshot")
+
+        # 1) inline=false (plain path) while halted -> real PNG, listener alive.
+        fd, path1 = tempfile.mkstemp(prefix="ncd19c-e2e-noinline-", suffix=".png")
         os.close(fd)
-        os.unlink(path)  # let MAME create it fresh
-        temp_files.append(path)
+        os.unlink(path1)
+        temp_files.append(path1)
+        res1 = client.request("screenshot", {"path": path1})
+        _assert(res1.get("path") == path1, f"screenshot path mismatch: {res1}")
+        _assert(os.path.exists(path1), f"screenshot file missing: {path1}")
+        _assert(os.path.getsize(path1) > 0, f"screenshot file empty: {path1}")
+        _assert("image_rgba" not in res1, f"no-inline response carried image_rgba: {res1}")
+        # LISTENER SURVIVAL: status must still answer, halted.
+        st = client.request("status", {})
+        _assert(st.get("halted") is True, f"listener died after no-inline screenshot: {st}")
 
-        res = client.request("screenshot", {"path": path, "inline": True})
-        rpath = res.get("path")
-        _assert(rpath == path, f"screenshot path mismatch: {rpath} != {path}")
-        _assert(os.path.exists(rpath), f"screenshot file does not exist: {rpath}")
-        _assert(os.path.getsize(rpath) > 0, f"screenshot file is empty: {rpath}")
-
-        w = res.get("width")
-        h_ = res.get("height")
-        _assert(isinstance(w, int) and isinstance(h_, int), f"bad size: {res}")
-        pixels = base64.b64decode(res["image_rgba"])
+        # 2) inline=true while halted -> safe response (real RGBA within cap OR
+        #    graceful degrade to note+path), and listener still alive.
+        fd, path2 = tempfile.mkstemp(prefix="ncd19c-e2e-inline-", suffix=".png")
+        os.close(fd)
+        os.unlink(path2)
+        temp_files.append(path2)
+        res2 = client.request("screenshot", {"path": path2, "inline": True})
+        _assert(res2.get("path") == path2, f"screenshot path mismatch: {res2}")
+        _assert(os.path.exists(path2), f"screenshot file missing: {path2}")
         _assert(
-            len(pixels) == w * h_ * 4,
-            f"image_rgba is {len(pixels)} bytes, expected {w}*{h_}*4 = {w * h_ * 4}",
+            screenshot_result_is_safe(res2),
+            f"inline screenshot response is not safe (would stress the socket): {res2}",
         )
+        if "image_rgba" in res2:
+            # Full-RGBA path only taken on small screens; verify exact sizing.
+            w = res2.get("width")
+            h_ = res2.get("height")
+            _assert(isinstance(w, int) and isinstance(h_, int), f"bad size: {res2}")
+            pixels = base64.b64decode(res2["image_rgba"])
+            _assert(
+                len(pixels) == w * h_ * 4,
+                f"image_rgba is {len(pixels)} bytes, expected {w}*{h_}*4",
+            )
+            _assert(len(pixels) <= MAX_INLINE_BYTES, f"inline RGBA over cap: {len(pixels)}")
+        else:
+            # ncd19c (1280x1024) degrades: expect a documented note.
+            _assert(res2.get("note") is not None, f"degrade response missing note: {res2}")
+        # LISTENER SURVIVAL again.
+        st = client.request("status", {})
+        _assert(st.get("halted") is True, f"listener died after inline screenshot: {st}")
 
     h.check("mame_screenshot", check_screenshot)
+
+    # ---- mame_screenshot_listener_survival: the regression guard -----------
+    # Several screenshots back-to-back while halted, each followed by a status;
+    # then one op of each other kind to prove the control channel survived the
+    # screenshot storm intact. This is the check that would FAIL against the
+    # pre-fix plugin (the first inline screenshot wedged the listener).
+    def check_screenshot_listener_survival():
+        _assert(_poll_halted(client), "expected CPU halted before survival check")
+        for i in range(3):
+            fd, p = tempfile.mkstemp(prefix=f"ncd19c-e2e-surv{i}-", suffix=".png")
+            os.close(fd)
+            os.unlink(p)
+            temp_files.append(p)
+            res = client.request("screenshot", {"path": p, "inline": True})
+            _assert(
+                screenshot_result_is_safe(res),
+                f"screenshot #{i} response unsafe: {res}",
+            )
+            st = client.request("status", {})
+            _assert(
+                st.get("halted") is True,
+                f"listener died after screenshot #{i}: {st}",
+            )
+
+        # Every other op kind still works after the screenshot storm. (An empty
+        # bp list comes back as {} via raise_for_error's `result or {}`, so
+        # accept list OR dict here -- the point is the op answered at all.)
+        bp_list = client.request("bp", {"action": "list"})
+        _assert(
+            isinstance(bp_list, (list, dict)),
+            f"bp list broke after screenshots: {bp_list}",
+        )
+        mem = client.request(
+            "mem", {"action": "read", "space": "data", "addr": RAM_SCRATCH, "len": 4}
+        )
+        _assert("data_b64" in mem, f"mem read broke after screenshots: {mem}")
+        reg = client.request("reg", {"action": "read", "name": "r1"})
+        _assert(reg.get("name") == "r1", f"reg read broke after screenshots: {reg}")
+        stepped = client.request("exec", {"action": "step"})
+        _assert(stepped.get("state") == "stop", f"exec step broke after screenshots: {stepped}")
+
+    h.check("mame_screenshot_listener_survival", check_screenshot_listener_survival)
+
+    # ---- mame_screenshot while RUNNING: regression that screenshot still
+    #      works (and keeps the listener alive) when the CPU is not halted. ---
+    def check_screenshot_running():
+        client.request("exec", {"action": "run"})
+        time.sleep(0.2)
+        fd, p = tempfile.mkstemp(prefix="ncd19c-e2e-running-", suffix=".png")
+        os.close(fd)
+        os.unlink(p)
+        temp_files.append(p)
+        res = client.request("screenshot", {"path": p})
+        _assert(res.get("path") == p, f"running screenshot path mismatch: {res}")
+        _assert(os.path.exists(p), f"running screenshot file missing: {p}")
+        _assert(
+            screenshot_result_is_safe(res),
+            f"running screenshot response unsafe: {res}",
+        )
+        # Listener alive in the running state: status must answer.
+        client.request("status", {})
+        # Return to a halt for subsequent checks.
+        client.request("exec", {"action": "halt"})
+        _assert(_poll_halted(client), "CPU did not halt after running screenshot")
+
+    h.check("mame_screenshot_running", check_screenshot_running)
 
     # ---- mame_disassemble: assert which branch the live binary takes --------
     # The design marks dasm best-effort: it either produces console disassembly

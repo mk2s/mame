@@ -196,6 +196,56 @@ def validate_wp_type(wtype: Any, default: str = "w") -> str:
 
 
 # --------------------------------------------------------------------------
+# screenshot inline-image safety (mirrors the plugin's degrade/validate rules)
+# --------------------------------------------------------------------------
+
+# The plugin's MAX_INLINE_BYTES (plugins/mcpbridge/init.lua). A raw RGBA payload
+# larger than this is NOT inlined on the NDJSON control channel; the plugin
+# degrades gracefully to a note plus the on-disk PNG path. Keep in sync with the
+# plugin constant.
+MAX_INLINE_BYTES = 262144  # 256 KiB of raw RGBA
+
+
+def inline_image_fits(width: int, height: int, cap: int = MAX_INLINE_BYTES) -> bool:
+    """Return True iff a width*height*4 RGBA buffer is within the inline cap.
+
+    Pure logic mirroring the plugin's bound decision so the contract is guarded
+    in CI without an emulator. A non-positive dimension never fits (the plugin
+    degrades when the snapshot size is unavailable).
+    """
+    if width <= 0 or height <= 0:
+        return False
+    return width * height * 4 <= cap
+
+
+def screenshot_result_is_safe(resp: dict, cap: int = MAX_INLINE_BYTES) -> bool:
+    """Return True iff a screenshot response cannot wedge the control channel.
+
+    A response is safe when it either omits ``image_rgba`` entirely (the
+    graceful-degrade shape: ``path`` plus an optional ``note``), or carries an
+    ``image_rgba`` whose decoded length equals ``width*height*4`` AND is within
+    the inline cap. A mismatched or oversized ``image_rgba`` is unsafe.
+    """
+    if not isinstance(resp, dict):
+        return False
+    if "image_rgba" not in resp:
+        # Degrade shape: only the path (and maybe width/height/note).
+        return True
+    width = resp.get("width")
+    height = resp.get("height")
+    if not isinstance(width, int) or not isinstance(height, int):
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    try:
+        decoded = b64_decode(resp["image_rgba"])
+    except WireError:
+        return False
+    expected = width * height * 4
+    return len(decoded) == expected and len(decoded) <= cap
+
+
+# --------------------------------------------------------------------------
 # TCP client
 # --------------------------------------------------------------------------
 

@@ -13,15 +13,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import wire  # noqa: E402
 from wire import (  # noqa: E402
+    MAX_INLINE_BYTES,
     WireError,
     b64_decode,
     b64_encode,
     encode_int_field,
     encode_request,
+    inline_image_fits,
     is_notification,
     is_response,
     parse_int,
     raise_for_error,
+    screenshot_result_is_safe,
     split_lines,
     to_hex,
     validate_space,
@@ -197,3 +200,79 @@ def test_bad_addr_raises_bad_args():
         parse_int("0xnothex", "addr")
     assert exc.value.code == "bad_args"
     assert "addr" in str(exc.value)
+
+
+# --------------------------------------------------------------------------
+# screenshot inline-image safety (regression for the socket-wedging bug):
+# a screenshot response must never carry an oversized or mismatched RGBA blob
+# that would corrupt the NDJSON framing and take down the listener.
+# --------------------------------------------------------------------------
+
+
+def test_inline_image_fits_bounds():
+    # ncd19c full screen: 1280*1024*4 = 5.2 MB, far over the 256 KiB cap.
+    assert inline_image_fits(1280, 1024) is False
+    # a small screen fits.
+    assert inline_image_fits(16, 16) is True
+    # exactly at the cap fits; one pixel over does not.
+    # cap/4 = 65536 RGBA pixels; 256x256 = 65536 -> exactly MAX_INLINE_BYTES.
+    assert 256 * 256 * 4 == MAX_INLINE_BYTES
+    assert inline_image_fits(256, 256) is True
+    assert inline_image_fits(256, 257) is False
+    # non-positive dimensions never fit (size-unavailable degrade path).
+    assert inline_image_fits(0, 0) is False
+    assert inline_image_fits(-1, 10) is False
+
+
+def test_screenshot_result_safe_degrade_shape():
+    # Oversized target degrades: no image_rgba, just path + note. SAFE.
+    degraded = {
+        "path": "/tmp/s.png",
+        "width": 1280,
+        "height": 1024,
+        "inline": False,
+        "note": "inline image omitted: 5242880 bytes exceeds plugin inline cap 262144; read the PNG at 'path'",
+    }
+    assert screenshot_result_is_safe(degraded) is True
+    # bare path-only response is also safe.
+    assert screenshot_result_is_safe({"path": "/tmp/s.png"}) is True
+
+
+def test_screenshot_result_safe_small_correct_rgba():
+    w, h = 16, 16
+    pixels = bytes(w * h * 4)  # correctly sized RGBA buffer
+    resp = {
+        "path": "/tmp/s.png",
+        "width": w,
+        "height": h,
+        "inline": True,
+        "image_rgba": b64_encode(pixels),
+    }
+    assert screenshot_result_is_safe(resp) is True
+
+
+def test_screenshot_result_unsafe_mismatched_rgba():
+    # image_rgba length does not match width*height*4 -> UNSAFE.
+    resp = {
+        "path": "/tmp/s.png",
+        "width": 16,
+        "height": 16,
+        "inline": True,
+        "image_rgba": b64_encode(b"\x00\x00\x00\x00"),  # only 4 bytes
+    }
+    assert screenshot_result_is_safe(resp) is False
+
+
+def test_screenshot_result_unsafe_oversized_rgba():
+    # An image_rgba that decodes larger than the cap is UNSAFE even if it
+    # matches width*height*4 (this is the shape the fix must never emit).
+    w, h = 300, 300  # 300*300*4 = 360000 bytes > 262144 cap
+    pixels = bytes(w * h * 4)
+    resp = {
+        "path": "/tmp/s.png",
+        "width": w,
+        "height": h,
+        "inline": True,
+        "image_rgba": b64_encode(pixels),
+    }
+    assert screenshot_result_is_safe(resp) is False

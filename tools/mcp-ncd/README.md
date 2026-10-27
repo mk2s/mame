@@ -107,8 +107,16 @@ with code `not_available` and a message asking whether MAME is running with
   from MAME's CWD); a missing/unreadable file returns `io_error` with the OS
   message.
 - **`mame_screenshot`**: if `path` is omitted the server synthesizes an absolute
-  temp path; the returned `path` is always a real file. `inline=true` adds
-  `image_rgba` (base64 raw RGBA) plus `width`/`height`.
+  temp path; the returned `path` is always a real file (`scr:snapshot` captures
+  the current frame whether the CPU is running or halted). `inline=true` adds
+  `image_rgba` (base64 raw RGBA) plus `width`/`height` **only when the raw RGBA
+  fits the plugin's 256 KiB inline cap** (`MAX_INLINE_BYTES`). The NDJSON
+  control channel is for small control messages, not bulk image transport, so a
+  larger capture (e.g. ncd19c's 1280×1024 = 5.2 MB) degrades gracefully: the
+  response carries `inline:false`, `width`/`height`, and a `note` instead of
+  `image_rgba`, and the caller reads the pixels from the on-disk PNG at `path`.
+  A screenshot never corrupts or takes down the control socket, running or
+  halted.
 - **`mame_disassemble`**: indirect — the server passes a temp file, the plugin
   runs the console `dasm` command into it, and the server reads it back. Returns
   `not_available` if the console command or read-back fails.
