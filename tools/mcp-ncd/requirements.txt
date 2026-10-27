@@ -1,0 +1,4 @@
+# MCP Python SDK, pinned to an exact version on the stable 1.x line.
+# (2.x is a major rework with breaking changes to the server API; this server
+# is written against the 1.x low-level mcp.server.Server / stdio_server API.)
+mcp==1.30.0
