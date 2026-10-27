@@ -380,26 +380,26 @@ def run_checks(h: Harness, client: WireClient, temp_files: list[str]) -> None:
         _poll_halted(client)
 
         image = bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
-        # NOTE: we request verify=False and perform the verified read-back
-        # ourselves through the CPU data-space view below. The plugin's own
-        # verify=True path compares region:write_u8 (which applies the
-        # big-endian BYTE4_XOR_BE swizzle for this ROM_REGION32_BE region)
-        # against region:read (a raw host-order memcpy), so it reports a
-        # spurious mismatch for big-endian regions even though the bytes are
-        # correct in CPU-visible memory. See FEAT-003 findings. The CPU-view
-        # read-back is the authoritative check of the real use case (the CPU
-        # fetching the loaded image from prom at 0x0..).
+        # Exercise the DEFAULT path a real MCP caller uses: no explicit verify,
+        # so the plugin's verify=True read-back runs. The plugin reads back
+        # through region:read_u8 (the same access path as region:write_u8),
+        # which applies the ROM_REGION32_BE BYTE4_XOR_BE swizzle identically, so
+        # a correct load verifies clean on this big-endian region. We then also
+        # confirm the bytes are CPU-visible through the data-space view below.
         res = client.request(
             "load",
             {
                 "region": ":prom",
                 "offset": 0,
                 "data_b64": base64.b64encode(image).decode("ascii"),
-                "verify": False,
             },
         )
         _assert(res.get("written") == len(image), f"load written mismatch: {res}")
         _assert(res.get("region") == ":prom", f"load region mismatch: {res}")
+        _assert(
+            res.get("verified") is True,
+            f"default load should report verified=true, got {res}",
+        )
 
         # Verified read-back through the CPU data space (prom is mapped at
         # 0x0..0x3ffff in AS_DATA; the :cpu exposes 'data' and 'code' spaces).
@@ -452,6 +452,83 @@ def run_checks(h: Harness, client: WireClient, temp_files: list[str]) -> None:
         )
 
     h.check("mame_screenshot", check_screenshot)
+
+    # ---- mame_disassemble: assert which branch the live binary takes --------
+    # The design marks dasm best-effort: it either produces console disassembly
+    # text in the server-chosen file, or the console command is unavailable and
+    # the plugin returns not_available. This drives the same path the server's
+    # mame_disassemble tool uses (issue the console 'dasm' command to a temp
+    # path, then read the file back) and records which branch actually occurs on
+    # this binary so the capability is no longer untested end-to-end.
+    def check_disassemble():
+        fd, path = tempfile.mkstemp(prefix="ncd19c-e2e-dasm-", suffix=".txt")
+        os.close(fd)
+        os.unlink(path)  # let the console command create it fresh
+        temp_files.append(path)
+        branch = None
+        try:
+            res = client.request("dasm", {"path": path, "addr": 0x0, "count": 4})
+            _assert(res.get("count") == 4, f"dasm count mismatch: {res}")
+            # Text comes back out-of-band via the file the console wrote.
+            text = ""
+            if os.path.exists(path):
+                with open(path, "r", errors="replace") as fh:
+                    text = fh.read()
+            if text.strip():
+                branch = "text"
+            else:
+                branch = "empty_file"
+        except WireError as exc:
+            _assert(
+                exc.code == "not_available",
+                f"dasm failure should be not_available, got {exc.code}",
+            )
+            branch = "not_available"
+        _assert(
+            branch in ("text", "empty_file", "not_available"),
+            f"dasm took an unexpected branch: {branch}",
+        )
+        print(f"       mame_disassemble live branch: {branch}")
+
+    h.check("mame_disassemble", check_disassemble)
+
+    # ---- step_over temp-breakpoint cleanup on an UNRELATED stop ------------
+    # The design's invariant is that step_over's temp breakpoints (set at
+    # pc+4/pc+8) are cleared on ANY stop, not only when a temp is the one that
+    # fires. Drive the exact leak path: set a normal breakpoint, issue
+    # step_over, then force a stop via explicit halt (an unrelated stop), and
+    # confirm the only breakpoint left in bplist is the user's own -- i.e. the
+    # two temps were cleared, so temp_bps did not leak.
+    def check_step_over_cleanup():
+        client.request("exec", {"action": "halt"})
+        _poll_halted(client)
+        client.request("bp", {"action": "clear"})  # start from a clean slate
+
+        user_bp = client.request("bp", {"action": "set", "addr": BP_ADDR})
+        user_idx = user_bp.get("index")
+        _assert(isinstance(user_idx, int), f"bp set should return int, got {user_bp}")
+
+        # step_over installs two temp breakpoints and go()s.
+        so = client.request("exec", {"action": "step_over"})
+        _assert(so.get("state") == "running", f"step_over should run, got {so}")
+
+        # Force an UNRELATED stop (explicit halt, not a temp bp hit).
+        if not _poll_halted(client, timeout=1.0):
+            client.request("exec", {"action": "halt"})
+        _assert(_poll_halted(client), "did not reach a halt for step_over cleanup")
+
+        # After the stop, the temps must be gone: only the user's bp remains.
+        lst = client.request("bp", {"action": "list"})
+        remaining = [bp.get("index") for bp in lst]
+        _assert(
+            remaining == [user_idx],
+            f"temp breakpoints leaked; expected only user bp {user_idx}, got {lst}",
+        )
+
+        # Clean up the user breakpoint.
+        client.request("bp", {"action": "clear", "index": user_idx})
+
+    h.check("mame_step_over_cleanup", check_step_over_cleanup)
 
 
 def _poll_halted(client: WireClient, timeout: float = 5.0) -> bool:

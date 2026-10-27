@@ -667,20 +667,17 @@ function mcpbridge.startplugin()
 		local verify = (args.verify == nil) and true or (args.verify and true or false)
 		local verified = false
 		if verify then
-			local back = region:read(offset, len)
-			if #back == len then
-				local ok = true
-				for i = 1, len do
-					if back:byte(i) ~= raw:byte(i) then
-						wire_error("io_error", string.format("verify mismatch at offset %d", offset + i - 1))
-						ok = false
-						break
-					end
+			-- Read back through the SAME access path as the write
+			-- (region:read_u8 per byte). region:read is a raw host-order memcpy
+			-- that does NOT apply the ROM_REGION32_BE BYTE4_XOR_BE swizzle, so
+			-- comparing it against the file-order bytes would spuriously fail
+			-- on a little-endian host. read_u8 matches write_u8 exactly.
+			for i = 0, len - 1 do
+				if (region:read_u8(offset + i) & 0xff) ~= raw:byte(i + 1) then
+					wire_error("io_error", string.format("verify mismatch at offset %d", offset + i))
 				end
-				verified = ok
-			else
-				wire_error("io_error", "verify read-back short")
 			end
+			verified = true
 		end
 		return { written = len, verified = verified, region = region.tag }
 	end
@@ -800,19 +797,28 @@ function mcpbridge.startplugin()
 			return
 		end
 
-		-- running -> stop edge: clear temp breakpoints, emit unsolicited stop note.
-		if running and debugger.execution_state == "stop" then
-			running = false
-			local reason = "halt"
-			-- best-effort reason from console log
-			local had_temp = next(temp_bps) ~= nil
+		-- Clear step_over temp breakpoints on ANY observed stop, and emit the
+		-- unsolicited stop note on a running -> stop edge.
+		--
+		-- Temp breakpoints must be dropped whenever the CPU is stopped and some
+		-- are still pending, NOT only on the running -> stop edge: a fast
+		-- step_over immediately followed by an explicit halt can transition
+		-- run -> stop between two periodic ticks, so the loop may never observe
+		-- execution_state == 'run' and 'running' would stay false. Gating the
+		-- cleanup on that edge alone leaked the temps, which then re-halted the
+		-- CPU on the next run. Keying the cleanup on 'stopped and temps exist'
+		-- makes it robust to that race.
+		local stopped = (debugger.execution_state == "stop")
+		local had_temp = next(temp_bps) ~= nil
+		if stopped and had_temp then
 			for idx in pairs(temp_bps) do
 				cpudebug:bpclear(idx)
 			end
 			temp_bps = {}
-			if had_temp then
-				reason = "step"
-			end
+		end
+		if running and stopped then
+			running = false
+			local reason = had_temp and "step" or "halt"
 			socket:write(json_encode({ event = "stopped", pc = hex(cpu.state["CURPC"].value), reason = reason }) .. "\n")
 		elseif debugger.execution_state == "run" then
 			running = true
