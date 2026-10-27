@@ -1,0 +1,10 @@
+{
+  "plugin": {
+	"name": "mcpbridge",
+	"description": "MCP bridge: newline-delimited JSON control socket for external automation (ncd19c)",
+	"version": "0.0.1",
+	"author": "mcp-ncd",
+	"type": "plugin",
+	"start": "false"
+  }
+}
