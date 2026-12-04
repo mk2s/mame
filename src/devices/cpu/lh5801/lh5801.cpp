@@ -16,6 +16,8 @@
 
 #include "emu.h"
 #include "lh5801.h"
+#include <cstdio>
+#include <cstdlib>
 #include "5801dasm.h"
 
 #define VERBOSE 0
@@ -168,7 +170,9 @@ void lh5801_cpu_device::state_string_export(const device_state_entry &entry, std
 
 void lh5801_cpu_device::device_reset()
 {
-	P = (m_program.read_byte(0xfffe) << 8) | m_program.read_byte(0xffff);
+	if (!m_trace && getenv("LH5801_TRACE")) m_trace = fopen(getenv("LH5801_TRACE"), "w");
+	if (m_trace) fprintf(m_trace, "RESET\n");
+	P = (trd(0, 0xfffe) << 8) | trd(0, 0xffff);
 
 	m_idle = 0;
 
@@ -186,7 +190,7 @@ void lh5801_cpu_device::check_irq()
 		lh5801_push(m_t);
 		m_t &= ~IE;
 		lh5801_push_word(P);
-		P = (m_program.read_byte(0xfffc) << 8) | m_program.read_byte(0xfffd);
+		P = (trd(0, 0xfffc) << 8) | trd(0, 0xfffd);
 	}
 	else if (m_ir_flipflop[1] && (m_t & IE))
 	{
@@ -195,7 +199,7 @@ void lh5801_cpu_device::check_irq()
 		lh5801_push(m_t);
 		m_t &= ~IE;
 		lh5801_push_word(P);
-		P = (m_program.read_byte(0xfffa) << 8) | m_program.read_byte(0xfffb);
+		P = (trd(0, 0xfffa) << 8) | trd(0, 0xfffb);
 	}
 	else if (m_ir_flipflop[2] && (m_t & IE))
 	{
@@ -204,7 +208,7 @@ void lh5801_cpu_device::check_irq()
 		lh5801_push(m_t);
 		m_t &= ~IE;
 		lh5801_push_word(P);
-		P = (m_program.read_byte(0xfff8) << 8) | m_program.read_byte(0xfff9);
+		P = (trd(0, 0xfff8) << 8) | trd(0, 0xfff9);
 	}
 }
 
@@ -225,6 +229,7 @@ void lh5801_cpu_device::execute_run()
 			m_oldpc = P;
 
 			debugger_instruction_hook(P);
+			if (m_trace) fprintf(m_trace, "I %04X %02X %04X %04X %04X %04X %02X\n", P, m_a, X, Y, U, S, m_t);
 			lh5801_instruction();
 		}
 

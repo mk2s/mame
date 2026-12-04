@@ -21267,6 +21267,12 @@ minib
 @source:homebrew/mk1forth.cpp
 mk1forth
 
+@source:homebrew/mk58_1.cpp
+mk58_1
+
+@source:homebrew/mk58_2.cpp
+mk58_2
+
 @source:homebrew/p112.cpp
 p112
 

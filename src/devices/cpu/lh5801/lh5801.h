@@ -126,13 +126,16 @@ private:
 	int m_idle;
 	int m_icount;
 
+	FILE *m_trace = nullptr;
+	uint8_t trd(int sp, offs_t a) { a &= 0xffff; uint8_t d = sp ? m_io.read_byte(a) : m_program.read_byte(a); if (m_trace) fprintf(m_trace, "R %d %04X %02X\n", sp, a, d); return d; }
+	void twr(int sp, offs_t a, uint8_t d) { a &= 0xffff; if (m_trace) fprintf(m_trace, "W %d %04X %02X\n", sp, a, d); if (sp) m_io.write_byte(a, d); else m_program.write_byte(a, d); }
 	void check_irq();
 	void lh5801_instruction_fd();
 	void lh5801_instruction();
 	uint8_t lh5801_add_generic(int left, int right, int carry);
 	uint16_t lh5801_readop_word();
 	void lh5801_adc(uint8_t data);
-	void lh5801_add_mem(address_space &space, int addr, uint8_t data);
+	void lh5801_add_mem(int space, int addr, uint8_t data);
 	void lh5801_adr(PAIR *reg);
 	void lh5801_sbc(uint8_t data);
 	void lh5801_cpa(uint8_t a, uint8_t b);
@@ -140,11 +143,11 @@ private:
 	void lh5801_dca(uint8_t data);
 	void lh5801_dcs(uint8_t data);
 	void lh5801_and(uint8_t data);
-	void lh5801_and_mem(address_space &space, int addr, uint8_t data);
+	void lh5801_and_mem(int space, int addr, uint8_t data);
 	void lh5801_bit(uint8_t a, uint8_t b);
 	void lh5801_eor(uint8_t data);
 	void lh5801_ora(uint8_t data);
-	void lh5801_ora_mem(address_space &space, int addr, uint8_t data);
+	void lh5801_ora_mem(int space, int addr, uint8_t data);
 	void lh5801_lda(uint8_t data);
 	void lh5801_lde(PAIR *reg);
 	void lh5801_sde(PAIR *reg);
@@ -165,8 +168,8 @@ private:
 	void lh5801_sjp();
 	void lh5801_vector(int taken, int nr);
 	void lh5801_aex();
-	void lh5801_drl(address_space &space, int adr);
-	void lh5801_drr(address_space &space, int adr);
+	void lh5801_drl(int space, int adr);
+	void lh5801_drr(int space, int adr);
 	void lh5801_rol();
 	void lh5801_ror();
 	void lh5801_shl();
